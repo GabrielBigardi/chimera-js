@@ -54,8 +54,9 @@ back.
 
 ## Building it
 
-It needs a Chimera compiler newer than 0.4.0, built from Chimera's `main` branch: 0.4.0 loses some
-writes to lists that the engine relies on. The scripts are for bash, which is Git Bash on Windows.
+It needs [Chimera](https://github.com/GabrielBigardi/chimera#installing-chi) 0.5.0 or newer: 0.4.0
+loses some writes to lists that the engine relies on. The scripts are for bash, which is Git Bash on
+Windows.
 
 ```sh
 ./build.sh
