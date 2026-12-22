@@ -1,0 +1,9 @@
+navier-stokes node    0.136 s   jitless    1.855 s   oxide    1.202 s   chijs    1.167 s
+crypto        node    0.098 s   jitless    1.240 s   oxide    0.781 s   chijs    0.769 s
+deltablue     node    0.101 s   jitless    0.979 s   oxide    0.824 s   chijs    0.960 s
+richards      node    0.094 s   jitless    1.107 s   oxide    1.105 s   chijs    1.060 s
+earley-boyer  node    0.172 s   jitless    0.755 s   oxide    1.038 s   chijs    0.712 s
+raytrace      node    0.138 s   jitless    0.931 s   oxide    1.411 s   chijs    1.118 s
+splay         node    0.357 s   jitless    1.188 s   oxide    2.389 s   chijs    2.109 s
+regexp        node    0.167 s   jitless    0.352 s   oxide    0.749 s   chijs    0.914 s
+geomean       node    0.143 s   jitless    0.962 s   oxide    1.106 s   chijs    1.043 s

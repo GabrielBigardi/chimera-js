@@ -1,0 +1,1487 @@
+/// Compiles functions to bytecode for registers. An instruction is one integer: the operation in
+/// the low 8 bits, two registers of 13 bits (`a` and `b`), and `c`, a signed 30-bit number that is
+/// a register, a constant, a property or a place to jump to. Some instructions are followed by
+/// words the interpreter remembers property lookups in.
+///
+/// A function's registers are `this`, its parameters, its variables and then temporaries. A
+/// variable an inner function uses lives in a context on the heap instead.
+import { nodeNumber, nodeString, nodeName, nodeThis, nodeConstant, nodeRegExp, nodeArray, nodeObject, nodeFunction, nodeUnary, nodeUpdate, nodeBinary, nodeLogical, nodeAssign, nodeConditional, nodeCall, nodeNew, nodeMember, nodeIndex, nodeSequence, nodeSpread, nodeVar, nodeExpression, nodeIf, nodeFor, nodeForIn, nodeWhile, nodeDoWhile, nodeReturn, nodeBreak, nodeContinue, nodeThrow, nodeTry, nodeSwitch, nodeBlock, nodeLabeled, kinds, first, second, third, extra, functions } from parser
+import memory
+import parser
+
+export mut var code: int[] = []
+
+// For each function: where its code starts (-1 until it's compiled), how many parameters and
+// registers it has, how many registers to clear, its context's size, and the registers that get
+// `arguments`, the rest parameter and the function itself.
+export mut var fnStart: int[] = []
+export mut var fnParameters: int[] = []
+export mut var fnRegisters: int[] = []
+export mut var fnClear: int[] = []
+export mut var fnContext: int[] = []
+export mut var fnSpecial: int[] = []
+export mut var fnQuick: int[] = []
+export mut var fnArguments: int[] = []
+export mut var fnRest: int[] = []
+export mut var fnSelf: int[] = []
+export mut var fnHandlers: int[] = []
+
+/// How many properties the function gives `this`.
+export mut var fnFields: int[] = []
+
+/// Try blocks: the code they cover and where their handler is. A function's come one after
+/// another, inner ones first.
+export mut var handlerFrom: int[] = []
+export mut var handlerTo: int[] = []
+export mut var handlerCode: int[] = []
+export mut var handlerFunction: int[] = []
+
+/// Regular expression literals' patterns and flags.
+export mut var patterns: int[] = []
+
+mut var laidOut: bool[] = []
+
+// A variable's register, or -1 - its slot in the function's context.
+mut var variablePlace: int[] = []
+
+mut var compiling: int = 0
+mut var temporary: int = 0
+mut var mostRegisters: int = 0
+mut var labelPlace: int[] = []
+mut var patches: int[] = []
+
+/// What `break` and `continue` can reach: loops, switches, labels and the `finally` blocks on the
+/// way.
+struct Flow
+{
+    breakLabel: int
+    continueLabel: int
+    names: int[]
+    /// For a `finally`: the registers saying how it was reached and with what value, and where
+    /// each way of leaving through it goes on to.
+    reason: int = -1
+    exits: int[] = []
+}
+
+mut var flows: Flow[] = []
+mut var pendingNames: int[] = []
+
+function emit(operation: int, a: int = 0, b: int = 0, c: int = 0): int
+{
+    code.push(operation | (a << 8) | ((b & 0x1FFF) << 21) | (c << 34))
+    return code.length - 1
+}
+
+function newLabel(): int
+{
+    labelPlace.push(-1)
+    return labelPlace.length - 1
+}
+
+function place(label: int)
+{
+    labelPlace[label] = code.length
+}
+
+function jump(operation: int, a: int, b: int, label: int)
+{
+    patches.push(emit(operation, a, b, 0))
+    patches.push(label)
+}
+
+function reserve(count: int): int
+{
+    var start := temporary
+    temporary += count
+    if (temporary > mostRegisters)
+    {
+        mostRegisters = temporary
+    }
+    if (temporary > 8000)
+    {
+        panic("a function needs too many registers")
+    }
+    return start
+}
+
+/// Makes room for the functions a script added.
+export function addFunctions()
+{
+    while (fnStart.length < functions.length)
+    {
+        fnStart.push(-1)
+        fnParameters.push(functions[fnStart.length - 1].parameters.length)
+        fnRegisters.push(0)
+        fnClear.push(0)
+        fnContext.push(0)
+        fnSpecial.push(0)
+        fnQuick.push(0)
+        fnArguments.push(0)
+        fnRest.push(0)
+        fnSelf.push(0)
+        fnHandlers.push(0)
+        fnFields.push(0)
+        laidOut.push(false)
+    }
+    while (variablePlace.length < parser.variableName.length)
+    {
+        variablePlace.push(0)
+    }
+}
+
+function layOut(index: int)
+{
+    if (laidOut[index])
+    {
+        return
+    }
+    laidOut[index] = true
+    var info := functions[index]
+    if (info.outer < 0)
+    {
+        fnRegisters[index] = 1
+        return
+    }
+    mut var register := 1 + info.parameters.length
+    mut var slots := 0
+    for (variable in info.variables)
+    {
+        var atom := parser.variableName[variable]
+        mut var home := 0
+        for (parameter, position in info.parameters)
+        {
+            if (parameter == atom)
+            {
+                home = position + 1
+            }
+        }
+        if (home == 0)
+        {
+            home = register
+            register += 1
+        }
+        if (atom == info.rest && atom != 0)
+        {
+            fnRest[index] = home
+        }
+        else if (atom == parser.atomArguments && home > info.parameters.length)
+        {
+            fnArguments[index] = home
+        }
+        else if (info.ownName && atom == info.name && home > info.parameters.length)
+        {
+            fnSelf[index] = home
+        }
+        variablePlace[variable] = home
+        if (parser.variableCaptured[variable])
+        {
+            slots += 1
+            variablePlace[variable] = -slots
+        }
+    }
+    fnRegisters[index] = register
+    fnContext[index] = slots
+}
+
+/// Compiles a function the first time it's called.
+export function compile(index: int)
+{
+    layOut(index)
+    var info := functions[index]
+    compiling = index
+    temporary = fnRegisters[index]
+    mostRegisters = temporary
+    labelPlace = []
+    patches = []
+    flows = []
+    pendingNames = []
+    var start := code.length
+    var firstHandler := handlerFrom.length
+    fnClear[index] = temporary
+    if (info.outer < 0)
+    {
+        for (variable in info.variables)
+        {
+            var cell := memory.globalCell(parser.variableName[variable])
+            if (memory.globalCells[cell] == memory.holeValue)
+            {
+                memory.globalCells[cell] = memory.undefinedValue
+            }
+        }
+    }
+    else
+    {
+        // Values that arrive in registers but live in the context move there.
+        for (variable in info.variables)
+        {
+            var atom := parser.variableName[variable]
+            var home := variablePlace[variable]
+            if (atom == parser.atomThis)
+            {
+                if (home > 0)
+                {
+                    emit(3, home, 0)
+                }
+                else
+                {
+                    emit(73, 0, 0, -1 - home)
+                }
+                continue
+            }
+            if (home > 0)
+            {
+                continue
+            }
+            mut var register := 0
+            for (parameter, position in info.parameters)
+            {
+                if (parameter == atom)
+                {
+                    register = position + 1
+                }
+            }
+            if (atom == info.rest && atom != 0)
+            {
+                register = fnRest[index]
+            }
+            else if (register == 0 && atom == parser.atomArguments)
+            {
+                register = fnArguments[index]
+            }
+            else if (register == 0 && info.ownName && atom == info.name)
+            {
+                register = fnSelf[index]
+            }
+            if (register > 0)
+            {
+                emit(73, register, 0, -1 - home)
+            }
+        }
+    }
+    for (inner in info.hoisted)
+    {
+        var made := reserve(1)
+        emit(92, made, 0, inner)
+        store(parser.lookup(info.scope, functions[inner].name), functions[inner].name, made)
+        temporary = made
+    }
+    statements(info.body)
+    emit(103)
+    var end := code.length
+    mut var i := 0
+    while (i < patches.length)
+    {
+        code[patches[i]] = code[patches[i]] | (labelPlace[patches[i + 1]] << 34)
+        i += 2
+    }
+    for (_ in firstHandler..<handlerFrom.length)
+    {
+        handlerFunction.push(index)
+    }
+    fnHandlers[index] = firstHandler
+    fnRegisters[index] = mostRegisters + 2
+    fnSpecial[index] = (info.usesThis && !info.isArrow ? 1 : 0) | (fnArguments[index] + fnRest[index] + fnSelf[index] > 0 ? 2 : 0) | (firstHandler < handlerFrom.length ? 4 : 0)
+    fnStart[index] = start
+    // What a call needs in one word, when the function is a common one: where it starts, how many
+    // registers it has and must clear, its parameters, and by its sign whether it uses `this`.
+    if (fnContext[index] == 0 && (fnSpecial[index] & 2) == 0 && start < 1 << 28 &&
+        fnRegisters[index] < 4096 && info.parameters.length < 256)
+    {
+        fnQuick[index] = start | fnRegisters[index] << 28 | fnClear[index] << 40 | info.parameters.length << 52 | (fnSpecial[index] & 1) << 63
+    }
+    assert(end > start)
+}
+
+// Variables
+
+// How many contexts out from the function being compiled a variable's is.
+function depthOf(variable: int): int
+{
+    mut var owner := compiling
+    mut var depth := 0
+    while (owner != parser.variableFunction[variable])
+    {
+        layOut(owner)
+        if (fnContext[owner] > 0)
+        {
+            depth += 1
+        }
+        owner = functions[owner].outer
+    }
+    return depth
+}
+
+function isGlobal(variable: int): bool =>
+    variable < 0 || functions[parser.variableFunction[variable]].outer < 0
+
+// The register a name's variable lives in, or -1 when it lives elsewhere.
+function localRegister(name: int): int
+{
+    if (kinds[name] == nodeThis)
+    {
+        return 0
+    }
+    if (kinds[name] != nodeName)
+    {
+        return -1
+    }
+    var variable := parser.lookup(second[name], first[name])
+    if (isGlobal(variable) || parser.variableCaptured[variable])
+    {
+        return -1
+    }
+    layOut(parser.variableFunction[variable])
+    return variablePlace[variable]
+}
+
+function load(name: int, to: int)
+{
+    var variable := parser.lookup(second[name], first[name])
+    if (isGlobal(variable))
+    {
+        emit(70, to, 0, memory.globalCell(first[name]))
+    }
+    else if (parser.variableCaptured[variable])
+    {
+        var depth := depthOf(variable)
+        layOut(parser.variableFunction[variable])
+        emit(72, to, depth, -1 - variablePlace[variable])
+    }
+    else if (variablePlace[variable] != to)
+    {
+        emit(3, to, variablePlace[variable])
+    }
+}
+
+function store(variable: int, atom: int, from: int)
+{
+    if (isGlobal(variable))
+    {
+        emit(71, from, 0, memory.globalCell(atom))
+    }
+    else if (parser.variableCaptured[variable])
+    {
+        var depth := depthOf(variable)
+        layOut(parser.variableFunction[variable])
+        emit(73, from, depth, -1 - variablePlace[variable])
+    }
+    else if (variablePlace[variable] != from)
+    {
+        emit(3, variablePlace[variable], from)
+    }
+}
+
+function storeName(name: int, from: int)
+{
+    store(parser.lookup(second[name], first[name]), first[name], from)
+}
+
+// Whether evaluating `tree` may assign the variable `name` names.
+function assigns(tree: int, name: int): bool
+{
+    if (tree <= 0)
+    {
+        return false
+    }
+    var kind := kinds[tree]
+    if (kind == nodeAssign)
+    {
+        return kinds[second[tree]] == nodeName && first[second[tree]] == first[name] ||
+            assigns(second[tree], name) || assigns(third[tree], name)
+    }
+    if (kind == nodeUpdate)
+    {
+        return kinds[second[tree]] == nodeName && first[second[tree]] == first[name] ||
+            assigns(second[tree], name)
+    }
+    if (kind == nodeUnary)
+    {
+        return assigns(second[tree], name)
+    }
+    if (kind == nodeBinary || kind == nodeLogical)
+    {
+        return assigns(second[tree], name) || assigns(third[tree], name)
+    }
+    if (kind == nodeConditional)
+    {
+        return assigns(first[tree], name) || assigns(second[tree], name) ||
+            assigns(third[tree], name)
+    }
+    if (kind == nodeMember || kind == nodeSpread)
+    {
+        return assigns(first[tree], name)
+    }
+    if (kind == nodeIndex || kind == nodeSequence)
+    {
+        return assigns(first[tree], name) || assigns(second[tree], name)
+    }
+    if (kind == nodeCall || kind == nodeNew)
+    {
+        return assigns(first[tree], name) || anyAssigns(second[tree], name)
+    }
+    if (kind == nodeArray || kind == nodeObject)
+    {
+        return anyAssigns(first[tree], name)
+    }
+    return false
+}
+
+function anyAssigns(list: int, name: int): bool
+{
+    for (i in 1..=extra[list])
+    {
+        if (assigns(extra[list + i], name))
+        {
+            return true
+        }
+    }
+    return false
+}
+
+// Expressions
+
+/// Evaluates an expression into some register: its variable's own when it's a plain local one.
+function operand(tree: int): int
+{
+    var register := localRegister(tree)
+    if (register >= 0)
+    {
+        return register
+    }
+    // `++i` leaves its value in the variable.
+    if (changesInPlace(tree))
+    {
+        update(tree, -1)
+        return localRegister(second[tree])
+    }
+    var target := reserve(1)
+    into(tree, target)
+    return target
+}
+
+function changesInPlace(tree: int): bool =>
+    kinds[tree] == nodeUpdate && third[tree] != 0 && kinds[second[tree]] == nodeName &&
+    localRegister(second[tree]) >= 0
+
+// The same, for an operand used after `later` is evaluated, which may change its variable.
+function operandBefore(tree: int, later: int): int
+{
+    var register := operand(tree)
+    var name := changesInPlace(tree) ? second[tree] : tree
+    if (kinds[name] != nodeName || localRegister(name) < 0 || !assigns(later, name))
+    {
+        return register
+    }
+    var copy := reserve(1)
+    emit(3, copy, register)
+    return copy
+}
+
+function smallConstant(tree: int, limit: int): bool =>
+    kinds[tree] == nodeNumber && memory.isInt(first[tree]) && first[tree] >= -limit &&
+    first[tree] < limit
+
+function effect(tree: int)
+{
+    var mark := temporary
+    switch (kinds[tree])
+    {
+        14 => assign(tree, -1)
+        11 => update(tree, -1)
+        20 =>
+        {
+            effect(first[tree])
+            effect(second[tree])
+        }
+        13 =>
+        {
+            var end := newLabel()
+            branch(second[tree], end, first[tree] == 1)
+            effect(third[tree])
+            place(end)
+        }
+        15 =>
+        {
+            var otherwise := newLabel()
+            var end := newLabel()
+            branch(first[tree], otherwise, false)
+            effect(second[tree])
+            jump(35, 0, 0, end)
+            place(otherwise)
+            effect(third[tree])
+            place(end)
+        }
+        _ => into(tree, reserve(1))
+    }
+    temporary = mark
+}
+
+function constant(value: int, to: int)
+{
+    if (memory.isInt(value) && value >= -500000000 && value < 500000000)
+    {
+        emit(2, to, 0, value)
+        return
+    }
+    emit(1, to)
+    code.push(value)
+}
+
+/// Evaluates an expression into register `to`, which nothing it reads may be in, except for the
+/// operands of its last operation.
+function into(tree: int, to: int)
+{
+    var mark := temporary
+    switch (kinds[tree])
+    {
+        1 or 2 or 5 => constant(first[tree], to)
+        3 => load(tree, to)
+        4 => emit(3, to, 0)
+        6 =>
+        {
+            patterns.push(first[tree])
+            patterns.push(second[tree])
+            emit(93, to, 0, patterns.length - 2)
+        }
+        7 => arrayLiteral(tree, to)
+        8 =>
+        {
+            emit(90, to, 0, extra[first[tree]] / 2)
+            mut var i := 1
+            while (i < extra[first[tree]])
+            {
+                var key := extra[first[tree] + i]
+                var value := operand(extra[first[tree] + i + 1])
+                if (key > 0)
+                {
+                    setProperty(to, key, value)
+                }
+                else
+                {
+                    var index := reserve(1)
+                    constant(-1 - key, index)
+                    emit(83, to, index, value)
+                }
+                temporary = mark
+                i += 2
+            }
+        }
+        9 => emit(92, to, 0, first[tree])
+        10 => unary(tree, to)
+        11 => update(tree, to)
+        12 => binary(first[tree], second[tree], third[tree], to)
+        13 =>
+        {
+            into(second[tree], to)
+            var end := newLabel()
+            jump(first[tree] == 1 ? 36 : 37, to, 0, end)
+            into(third[tree], to)
+            place(end)
+        }
+        14 => assign(tree, to)
+        15 =>
+        {
+            var otherwise := newLabel()
+            var end := newLabel()
+            branch(first[tree], otherwise, false)
+            into(second[tree], to)
+            jump(35, 0, 0, end)
+            place(otherwise)
+            into(third[tree], to)
+            place(end)
+        }
+        16 or 17 => call(tree, to)
+        18 =>
+        {
+            var object := operand(first[tree])
+            getProperty(to, object, second[tree])
+        }
+        19 =>
+        {
+            var object := operandBefore(first[tree], second[tree])
+            if (smallConstant(second[tree], 100000000) && first[second[tree]] >= 0)
+            {
+                emit(87, to, object, first[second[tree]])
+            }
+            else
+            {
+                emit(82, to, object, operand(second[tree]))
+            }
+        }
+        20 =>
+        {
+            effect(first[tree])
+            into(second[tree], to)
+        }
+        _ => panic("unknown expression {kinds[tree]}")
+    }
+    temporary = mark
+}
+
+function getProperty(to: int, object: int, atom: int)
+{
+    if (atom == parser.atomLength)
+    {
+        emit(84, to, object, atom)
+        return
+    }
+    emit(80, to, object, atom)
+    for (_ in 0..<5)
+    {
+        code.push(-1)
+    }
+}
+
+function setProperty(object: int, atom: int, value: int)
+{
+    if (object == 0)
+    {
+        fnFields[compiling] += 1
+    }
+    emit(81, object, value, atom)
+    for (_ in 0..<3)
+    {
+        code.push(-1)
+    }
+}
+
+function arrayLiteral(tree: int, to: int)
+{
+    var list := first[tree]
+    var count := extra[list]
+    mut var constants := count > 1 && count < 1000
+    for (i in 1..=count)
+    {
+        var kind := kinds[extra[list + i]]
+        if (extra[list + i] == 0 || kind != nodeNumber && kind != nodeString &&
+            kind != nodeConstant)
+        {
+            constants = false
+        }
+    }
+    if (constants)
+    {
+        emit(94, to, 0, count)
+        for (i in 1..=count)
+        {
+            code.push(first[extra[list + i]])
+        }
+        return
+    }
+    mut var plain := count <= 40
+    for (i in 1..=count)
+    {
+        if (extra[list + i] == 0 || kinds[extra[list + i]] == nodeSpread)
+        {
+            plain = false
+        }
+    }
+    if (plain)
+    {
+        var start := reserve(count)
+        for (i in 0..<count)
+        {
+            into(extra[list + 1 + i], start + i)
+        }
+        emit(91, to, start, count)
+        return
+    }
+    emit(91, to, 0, 0)
+    for (i in 1..=count)
+    {
+        var item := extra[list + i]
+        var mark := temporary
+        if (item == 0)
+        {
+            var hole := reserve(1)
+            emit(1, hole)
+            code.push(memory.holeValue)
+            emit(95, to, hole)
+        }
+        else if (kinds[item] == nodeSpread)
+        {
+            emit(96, to, operand(first[item]))
+        }
+        else
+        {
+            emit(95, to, operand(item))
+        }
+        temporary = mark
+    }
+}
+
+function unary(tree: int, to: int)
+{
+    var target := second[tree]
+    switch (first[tree])
+    {
+        5 =>
+        {
+            if (kinds[target] == nodeName && isGlobal(parser.lookup(second[target], first[target])))
+            {
+                emit(74, to, 0, memory.globalCell(first[target]))
+                return
+            }
+            emit(64, to, operand(target))
+        }
+        6 =>
+        {
+            effect(target)
+            constant(memory.undefinedValue, to)
+        }
+        7 =>
+        {
+            if (kinds[target] == nodeMember)
+            {
+                emit(85, to, operand(first[target]), second[target])
+            }
+            else if (kinds[target] == nodeIndex)
+            {
+                var object := operandBefore(first[target], second[target])
+                emit(86, to, object, operand(second[target]))
+            }
+            else
+            {
+                effect(target)
+                constant(memory.truth(kinds[target] != nodeName), to)
+            }
+        }
+        _ =>
+        {
+            var operation := switch (first[tree])
+            {
+                1 => 60
+                2 => 61
+                3 => 62
+                _ => 63
+            }
+            emit(operation, to, operand(target))
+        }
+    }
+}
+
+// `left operation right` into `to`. The operations are numbered as the parser does.
+function binary(operation: int, left: int, right: int, to: int)
+{
+    var a := operandBefore(left, right)
+    binaryWith(operation, a, right, to)
+}
+
+function binaryWith(operation: int, a: int, right: int, to: int)
+{
+    if (operation <= 11 && smallConstant(right, 500000000))
+    {
+        emit(15 + operation, to, a, first[right])
+        return
+    }
+    var b := operand(right)
+    switch (operation)
+    {
+        12 or 13 or 14 or 15 => emit(15 + operation, to, a, b)
+        16 => emit(31, to, a, b)
+        17 => emit(31, to, b, a)
+        18 => emit(32, to, a, b)
+        19 => emit(32, to, b, a)
+        20 => emit(33, to, a, b)
+        21 => emit(34, to, a, b)
+        _ => emit(4 + operation, to, a, b)
+    }
+}
+
+// Whether `value` can go straight into the variable's register: its last step is the only write.
+function writesOnce(value: int): bool
+{
+    var kind := kinds[value]
+    return kind <= nodeRegExp || kind == nodeFunction || kind == nodeUnary || kind == nodeBinary ||
+        kind == nodeCall || kind == nodeNew || kind == nodeMember || kind == nodeIndex
+}
+
+// An assignment, whose value also goes into `to` unless that's -1.
+function assign(tree: int, to: int)
+{
+    var operation := first[tree]
+    var target := second[tree]
+    var value := third[tree]
+    if (kinds[target] == nodeName)
+    {
+        var register := localRegister(target)
+        if (register >= 0)
+        {
+            if (operation > 0)
+            {
+                binary(operation, target, value, register)
+            }
+            else if (writesOnce(value))
+            {
+                into(value, register)
+            }
+            else
+            {
+                emit(3, register, operand(value))
+            }
+            if (to >= 0 && to != register)
+            {
+                emit(3, to, register)
+            }
+            return
+        }
+        mut var result := to >= 0 ? to : reserve(1)
+        if (operation > 0)
+        {
+            var before := reserve(1)
+            load(target, before)
+            binaryWith(operation, before, value, result)
+        }
+        else if (to < 0 && localRegister(value) >= 0)
+        {
+            result = localRegister(value)
+        }
+        else
+        {
+            into(value, result)
+        }
+        storeName(target, result)
+        return
+    }
+    if (kinds[target] == nodeMember)
+    {
+        var object := operandBefore(first[target], value)
+        mut var result := 0
+        if (operation > 0)
+        {
+            result = reserve(1)
+            getProperty(result, object, second[target])
+            binaryWith(operation, result, value, result)
+        }
+        else
+        {
+            result = operand(value)
+        }
+        setProperty(object, second[target], result)
+        if (to >= 0)
+        {
+            emit(3, to, result)
+        }
+        return
+    }
+    mut var object := operandBefore(first[target], second[target])
+    if (object == localRegister(first[target]) && kinds[first[target]] == nodeName &&
+        assigns(value, first[target]))
+    {
+        var copy := reserve(1)
+        emit(3, copy, object)
+        object = copy
+    }
+    var key := operandBefore(second[target], value)
+    mut var result := 0
+    if (operation > 0)
+    {
+        result = reserve(1)
+        emit(82, result, object, key)
+        binaryWith(operation, result, value, result)
+    }
+    else
+    {
+        result = operand(value)
+    }
+    emit(83, object, key, result)
+    if (to >= 0)
+    {
+        emit(3, to, result)
+    }
+}
+
+// `++` and `--`; the value goes into `to` unless that's -1.
+function update(tree: int, to: int)
+{
+    var step := first[tree] == 1 ? 65 : 66
+    var target := second[tree]
+    var before := third[tree] == 0 && to >= 0
+    if (kinds[target] == nodeName)
+    {
+        var register := localRegister(target)
+        if (register >= 0)
+        {
+            if (before)
+            {
+                // `x = x++` leaves the old value.
+                if (to == register)
+                {
+                    emit(61, to, to)
+                }
+                else
+                {
+                    emit(step + 2, to, register)
+                }
+                return
+            }
+            emit(step, register)
+            if (to >= 0 && to != register)
+            {
+                emit(3, to, register)
+            }
+            return
+        }
+        var value := reserve(1)
+        load(target, value)
+        if (before)
+        {
+            emit(61, to, value)
+        }
+        emit(step, value)
+        storeName(target, value)
+        if (to >= 0 && !before)
+        {
+            emit(3, to, value)
+        }
+        return
+    }
+    if (kinds[target] != nodeMember && kinds[target] != nodeIndex)
+    {
+        panic("this can't be changed")
+    }
+    var object := operandBefore(first[target], kinds[target] == nodeIndex ? second[target] : 0)
+    var key := kinds[target] == nodeIndex ? operand(second[target]) : 0
+    var value := reserve(1)
+    if (kinds[target] == nodeMember)
+    {
+        getProperty(value, object, second[target])
+    }
+    else
+    {
+        emit(82, value, object, key)
+    }
+    if (before)
+    {
+        emit(61, to, value)
+    }
+    emit(step, value)
+    if (kinds[target] == nodeMember)
+    {
+        setProperty(object, second[target], value)
+    }
+    else
+    {
+        emit(83, object, key, value)
+    }
+    if (to >= 0 && !before)
+    {
+        emit(3, to, value)
+    }
+}
+
+function call(tree: int, to: int)
+{
+    var callee := first[tree]
+    var list := second[tree]
+    var count := extra[list]
+    var isNew := kinds[tree] == nodeNew
+    var start := reserve(2)
+    if (!isNew && kinds[callee] == nodeMember)
+    {
+        into(first[callee], start + 1)
+        getProperty(start, start + 1, second[callee])
+    }
+    else if (!isNew && kinds[callee] == nodeIndex)
+    {
+        into(first[callee], start + 1)
+        var mark := temporary
+        emit(82, start, start + 1, operand(second[callee]))
+        temporary = mark
+    }
+    else
+    {
+        into(callee, start)
+        emit(1, start + 1)
+        code.push(memory.undefinedValue)
+    }
+    mut var spreads := false
+    for (i in 1..=count)
+    {
+        if (kinds[extra[list + i]] == nodeSpread)
+        {
+            spreads = true
+        }
+    }
+    if (spreads)
+    {
+        var items := reserve(1)
+        emit(91, items, 0, 0)
+        for (i in 1..=count)
+        {
+            var item := extra[list + i]
+            var mark := temporary
+            if (kinds[item] == nodeSpread)
+            {
+                emit(96, items, operand(first[item]))
+            }
+            else
+            {
+                emit(95, items, operand(item))
+            }
+            temporary = mark
+        }
+        emit(isNew ? 105 : 104, to, start, items)
+        return
+    }
+    var values := reserve(count)
+    for (i in 0..<count)
+    {
+        into(extra[list + 1 + i], values + i)
+    }
+    emit(isNew ? 101 : 100, to, start, count)
+}
+
+// Jumps to `label` when the condition comes out as `sense`, and goes on otherwise.
+function branch(tree: int, label: int, sense: bool)
+{
+    var mark := temporary
+    var kind := kinds[tree]
+    if (kind == nodeUnary && first[tree] == 3)
+    {
+        branch(second[tree], label, !sense)
+        return
+    }
+    if (kind == nodeLogical)
+    {
+        // `a && b` is false as soon as `a` is; `a || b` is true as soon as `a` is.
+        var isOr := first[tree] == 1
+        if (isOr == sense)
+        {
+            branch(second[tree], label, sense)
+            branch(third[tree], label, sense)
+        }
+        else
+        {
+            var skip := newLabel()
+            branch(second[tree], skip, !sense)
+            branch(third[tree], label, sense)
+            place(skip)
+        }
+        return
+    }
+    if (kind == nodeConstant)
+    {
+        if ((first[tree] == memory.trueValue) == sense)
+        {
+            jump(35, 0, 0, label)
+        }
+        return
+    }
+    if (kind == nodeBinary && first[tree] == 20)
+    {
+        var value := operandBefore(second[tree], third[tree])
+        jump(sense ? 115 : 116, value, operand(third[tree]), label)
+        temporary = mark
+        return
+    }
+    if (kind == nodeBinary && first[tree] >= 12 && first[tree] <= 19)
+    {
+        var operation := first[tree]
+        var right := third[tree]
+        if (operation <= 13 && kinds[right] == nodeConstant &&
+            (first[right] == memory.nullValue || first[right] == memory.undefinedValue))
+        {
+            jump((operation == 12) == sense ? 54 : 55, operand(second[tree]), 0, label)
+            temporary = mark
+            return
+        }
+        var a := operandBefore(second[tree], right)
+        if (operation >= 14 && operation <= 15 && kinds[right] == nodeString)
+        {
+            jump((operation == 14) == sense ? 113 : 114, a, 0, label)
+            code.push(first[right])
+            temporary = mark
+            return
+        }
+        if (smallConstant(right, 4096))
+        {
+            var jumps := switch (operation)
+            {
+                12 => sense ? 56 : 57
+                13 => sense ? 57 : 56
+                14 => sense ? 58 : 59
+                15 => sense ? 59 : 58
+                16 => sense ? 42 : 46
+                17 => sense ? 44 : 48
+                18 => sense ? 43 : 47
+                _ => sense ? 45 : 49
+            }
+            jump(jumps, a, first[right], label)
+            temporary = mark
+            return
+        }
+        var b := operand(right)
+        switch (operation)
+        {
+            12 => jump(sense ? 50 : 51, a, b, label)
+            13 => jump(sense ? 51 : 50, a, b, label)
+            14 => jump(sense ? 52 : 53, a, b, label)
+            15 => jump(sense ? 53 : 52, a, b, label)
+            16 => jump(sense ? 38 : 40, a, b, label)
+            17 => jump(sense ? 38 : 40, b, a, label)
+            18 => jump(sense ? 39 : 41, a, b, label)
+            _ => jump(sense ? 39 : 41, b, a, label)
+        }
+        temporary = mark
+        return
+    }
+    jump(sense ? 36 : 37, operand(tree), 0, label)
+    temporary = mark
+}
+
+// Statements
+
+function statements(list: int)
+{
+    for (i in 1..=extra[list])
+    {
+        statement(extra[list + i])
+    }
+}
+
+function takeNames(): int[]
+{
+    var names := pendingNames
+    pendingNames = []
+    return names
+}
+
+function statement(tree: int)
+{
+    if (tree <= 0)
+    {
+        return
+    }
+    var mark := temporary
+    switch (kinds[tree])
+    {
+        30 =>
+        {
+            mut var i := 1
+            while (i < extra[first[tree]])
+            {
+                var name := extra[first[tree] + i]
+                var value := extra[first[tree] + i + 1]
+                if (value != 0)
+                {
+                    var register := localRegister(name)
+                    if (register >= 0 && writesOnce(value))
+                    {
+                        into(value, register)
+                    }
+                    else
+                    {
+                        storeName(name, operand(value))
+                    }
+                    temporary = mark
+                }
+                i += 2
+            }
+        }
+        31 => effect(first[tree])
+        32 =>
+        {
+            var otherwise := newLabel()
+            branch(first[tree], otherwise, false)
+            statement(second[tree])
+            if (third[tree] != 0)
+            {
+                var end := newLabel()
+                jump(35, 0, 0, end)
+                place(otherwise)
+                statement(third[tree])
+                place(end)
+            }
+            else
+            {
+                place(otherwise)
+            }
+        }
+        33 =>
+        {
+            statement(first[tree])
+            loop(second[tree], extra[third[tree] + 2], extra[third[tree] + 1], true)
+        }
+        34 => forIn(tree)
+        35 => loop(first[tree], second[tree], 0, true)
+        36 => loop(second[tree], first[tree], 0, false)
+        37 =>
+        {
+            var value := first[tree] != 0 ? operand(first[tree]) : -1
+            leave(flows.length, value, -1)
+        }
+        38 or 39 =>
+        {
+            var isBreak := kinds[tree] == nodeBreak
+            mut var target := -1
+            for (flow, index in flows)
+            {
+                if (flow.reason >= 0)
+                {
+                    continue
+                }
+                if (first[tree] != 0)
+                {
+                    if (flow.names.contains(first[tree]))
+                    {
+                        target = index
+                    }
+                }
+                else if (isBreak ? flow.breakLabel >= 0 &&
+                    flow.names.first != -1 : flow.continueLabel >= 0)
+                {
+                    target = index
+                }
+            }
+            if (target < 0)
+            {
+                panic("nothing to break out of or continue")
+            }
+            leave(flows.length, -1, isBreak ? target * 2 : target * 2 + 1)
+        }
+        40 => emit(106, operand(first[tree]))
+        41 => tryStatement(tree)
+        42 => switchStatement(tree)
+        43 => statements(first[tree])
+        44 =>
+        {
+            pendingNames.push(first[tree])
+            var kind := kinds[second[tree]]
+            if (kind >= nodeFor && kind <= nodeDoWhile || kind == nodeLabeled)
+            {
+                statement(second[tree])
+            }
+            else
+            {
+                // -1 marks a label that isn't a loop's, which only a `break` with its name leaves.
+                var end := newLabel()
+                flows.push(Flow(breakLabel: end, continueLabel: -1, names: [-1] + takeNames()))
+                statement(second[tree])
+                flows.pop()
+                place(end)
+            }
+        }
+        _ => { }
+    }
+    temporary = mark
+}
+
+function loop(test: int, body: int, after: int, testFirst: bool)
+{
+    var again := newLabel()
+    var proceed := newLabel()
+    var end := newLabel()
+    // The test goes at the bottom, and a copy of it at the top decides whether to start.
+    if (testFirst && test != 0)
+    {
+        branch(test, end, false)
+    }
+    place(again)
+    flows.push(Flow(breakLabel: end, continueLabel: proceed, names: takeNames()))
+    statement(body)
+    flows.pop()
+    place(proceed)
+    if (after != 0)
+    {
+        effect(after)
+    }
+    if (test != 0)
+    {
+        branch(test, again, true)
+    }
+    else
+    {
+        jump(35, 0, 0, again)
+    }
+    place(end)
+}
+
+function forIn(tree: int)
+{
+    // The keys, how many were visited, and the object.
+    var iterator := reserve(3)
+    into(second[tree], iterator + 2)
+    emit(110, iterator)
+    var again := newLabel()
+    var end := newLabel()
+    place(again)
+    var key := reserve(1)
+    jump(111, key, iterator, end)
+    var target := first[tree]
+    if (kinds[target] == nodeName)
+    {
+        storeName(target, key)
+    }
+    else if (kinds[target] == nodeMember)
+    {
+        setProperty(operand(first[target]), second[target], key)
+    }
+    else
+    {
+        var object := operand(first[target])
+        emit(83, object, operand(second[target]), key)
+    }
+    flows.push(Flow(breakLabel: end, continueLabel: again, names: takeNames()))
+    statement(third[tree])
+    flows.pop()
+    jump(35, 0, 0, again)
+    place(end)
+}
+
+// Leaves for a `return` (`target` is -1, with the value's register or -1) or for flow
+// `target / 2`'s break or continue label, by way of the `finally` blocks in between.
+function leave(from: int, value: int, target: int)
+{
+    mut var index := from - 1
+    while (index >= 0 && (target < 0 || index > target / 2))
+    {
+        if (flows[index].reason >= 0)
+        {
+            var reason := flows[index].reason
+            mut var exit := flows[index].exits.indexOf(target) ?? -1
+            if (exit < 0)
+            {
+                exit = flows[index].exits.length
+                flows[index].exits.push(target)
+            }
+            if (value >= 0)
+            {
+                emit(3, reason + 1, value)
+            }
+            else
+            {
+                constant(memory.undefinedValue, reason + 1)
+            }
+            emit(2, reason, 0, 2 + exit)
+            jump(35, 0, 0, flows[index].breakLabel)
+            return
+        }
+        index -= 1
+    }
+    if (target < 0)
+    {
+        if (value >= 0)
+        {
+            emit(102, value)
+        }
+        else
+        {
+            emit(103)
+        }
+    }
+    else
+    {
+        jump(
+            35,
+            0,
+            0,
+            target % 2 == 0 ? flows[target / 2].breakLabel : flows[target / 2].continueLabel,
+        )
+    }
+}
+
+function addHandler(from: int, to: int, handler: int)
+{
+    if (from == to)
+    {
+        return
+    }
+    handlerFrom.push(from)
+    handlerTo.push(to)
+    handlerCode.push(handler)
+}
+
+function tryStatement(tree: int)
+{
+    // How the `finally` block was reached: 0 by going on, 1 by an error, and 2 and up for each
+    // way out through it. The register after it holds the error or the value returned.
+    var hasFinally := third[tree] != 0
+    var reason := hasFinally ? reserve(2) : -1
+    var last := newLabel()
+    var end := newLabel()
+    if (hasFinally)
+    {
+        flows.push(Flow(breakLabel: last, continueLabel: -1, names: [], reason: reason))
+    }
+    var start := code.length
+    statement(first[tree])
+    var covered := code.length
+    if (second[tree] != 0)
+    {
+        jump(35, 0, 0, end)
+        addHandler(start, covered, code.length)
+        var error := reserve(1)
+        emit(112, error)
+        storeName(extra[second[tree] + 1], error)
+        statement(extra[second[tree] + 2])
+    }
+    place(end)
+    if (!hasFinally)
+    {
+        return
+    }
+    emit(2, reason, 0, 0)
+    jump(35, 0, 0, last)
+    addHandler(start, code.length, code.length)
+    emit(112, reason + 1)
+    emit(2, reason, 0, 1)
+    place(last)
+    var exits := flows[flows.length - 1].exits
+    flows.pop()
+    statement(third[tree])
+    var normal := newLabel()
+    jump(58, reason, 0, normal)
+    var rethrow := newLabel()
+    jump(58, reason, 1, rethrow)
+    for (target, index in exits)
+    {
+        var skip := newLabel()
+        jump(59, reason, 2 + index, skip)
+        leave(flows.length, target < 0 ? reason + 1 : -1, target)
+        place(skip)
+    }
+    place(rethrow)
+    emit(106, reason + 1)
+    place(normal)
+}
+
+function switchStatement(tree: int)
+{
+    var subject := reserve(1)
+    into(first[tree], subject)
+    var cases := second[tree]
+    var count := extra[cases] / 2
+    var end := newLabel()
+    mut var labels: int[] = []
+    mut var fallback := end
+    for (i in 0..<count)
+    {
+        var label := newLabel()
+        labels.push(label)
+        var test := extra[cases + 1 + i * 2]
+        var mark := temporary
+        if (test < 0)
+        {
+            fallback = label
+        }
+        else if (smallConstant(test, 4096))
+        {
+            jump(58, subject, first[test], label)
+        }
+        else
+        {
+            jump(52, subject, operand(test), label)
+        }
+        temporary = mark
+    }
+    jump(35, 0, 0, fallback)
+    flows.push(Flow(breakLabel: end, continueLabel: -1, names: takeNames()))
+    for (i in 0..<count)
+    {
+        place(labels[i])
+        statements(extra[cases + 2 + i * 2])
+    }
+    flows.pop()
+    place(end)
+}

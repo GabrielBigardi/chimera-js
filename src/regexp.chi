@@ -1,0 +1,1167 @@
+/// JavaScript regular expressions: a parser, a compiler to a small program, and a matcher that
+/// backtracks with a stack of its own. Repeating one character or class is one instruction, which
+/// goes back a character at a time without pushing a choice for each.
+import memory
+import parser
+import runtime
+
+enum Node
+{
+    Empty
+    Unit(code: int)
+    Any
+    Class(index: int)
+    Sequence(items: Node[])
+    Choice(items: Node[])
+    Repeat(items: Node[], least: int, most: int, greedy: bool, firstGroup: int, lastGroup: int)
+    Group(items: Node[], index: int)
+    Look(items: Node[], negative: bool)
+    Back(index: int)
+    Start
+    End
+    Boundary(negative: bool)
+}
+
+/// A compiled pattern: where its program starts, its groups, its flags and which characters below
+/// 256 a match can start with, when that says anything.
+struct Program
+{
+    start: int
+    groups: int
+    isGlobal: bool
+    ignoreCase: bool
+    multiline: bool
+    anchored: bool
+    firstUnits: int
+}
+
+mut var programs: Program[] = []
+mut var known: Map<int, int> = [:]
+mut var steps: int[] = []
+
+// A class is 256 flags, then flags say what holds for the characters after those.
+mut var classes: bool[] = []
+mut var classRanges: int[][] = []
+mut var classNegative: bool[] = []
+
+mut var text: int[] = []
+mut var at: int = 0
+mut var groupCount: int = 0
+mut var ignoreCase: bool = false
+mut var multiline: bool = false
+mut var problem: string = ""
+
+function peek(ahead: int = 0): int => at + ahead < text.length ? text[at + ahead] : -1
+
+function upper(unit: int): int
+{
+    if (unit < 128)
+    {
+        return unit >= 97 && unit <= 122 ? unit - 32 : unit
+    }
+    var letter := char.fromCode(unit)
+    if (letter == null)
+    {
+        return unit
+    }
+    var other := letter.toUpper().code
+    return other < 128 ? unit : other
+}
+
+// The ranges of `\d`, `\s` and `\w`.
+var digits: int[] = [48, 57]
+var spaces: int[] = [9, 13, 32, 32, 0xA0, 0xA0, 0x1680, 0x1680, 0x2000, 0x200A, 0x2028, 0x2029, 0x202F, 0x202F, 0x205F, 0x205F, 0x3000, 0x3000, 0xFEFF, 0xFEFF]
+var wordUnits: int[] = [48, 57, 65, 90, 95, 95, 97, 122]
+
+function inverted(ranges: int[]): int[]
+{
+    mut var result: int[] = []
+    mut var from := 0
+    mut var i := 0
+    while (i < ranges.length)
+    {
+        if (ranges[i] > from)
+        {
+            result += [from, ranges[i] - 1]
+        }
+        from = ranges[i + 1] + 1
+        i += 2
+    }
+    if (from <= 0xFFFF)
+    {
+        result += [from, 0xFFFF]
+    }
+    return result
+}
+
+function newClass(ranges: int[], negative: bool): int
+{
+    var index := classRanges.length
+    for (unit in 0..<256)
+    {
+        classes.push(inClass(ranges, unit) != negative)
+    }
+    classRanges.push(ranges)
+    classNegative.push(negative)
+    return index
+}
+
+function inClass(ranges: int[], unit: int): bool
+{
+    mut var i := 0
+    while (i < ranges.length)
+    {
+        if (unit >= ranges[i] && unit <= ranges[i + 1])
+        {
+            return true
+        }
+        i += 2
+    }
+    if (!ignoreCase)
+    {
+        return false
+    }
+    i = 0
+    while (i < ranges.length)
+    {
+        if (ranges[i + 1] - ranges[i] < 1000)
+        {
+            for (other in ranges[i]..=ranges[i + 1])
+            {
+                if (upper(other) == upper(unit))
+                {
+                    return true
+                }
+            }
+        }
+        i += 2
+    }
+    return false
+}
+
+function classRange(letter: int): int[]?
+{
+    return switch (letter)
+    {
+        100 => digits
+        68 => inverted(digits)
+        115 => spaces
+        83 => inverted(spaces)
+        119 => wordUnits
+        87 => inverted(wordUnits)
+        _ => null
+    }
+}
+
+function hexadecimal(count: int): int
+{
+    mut var number := 0
+    for (i in 0..<count)
+    {
+        var digit := runtime.digitValue(peek(i))
+        if (digit < 0 || digit > 15)
+        {
+            return -1
+        }
+        number = number * 16 + digit
+    }
+    at += count
+    return number
+}
+
+// The character an escape stands for, after its backslash.
+function escapedUnit(): int
+{
+    var letter := peek()
+    at += 1
+    switch (letter)
+    {
+        110 => return 10
+        114 => return 13
+        116 => return 9
+        118 => return 11
+        102 => return 12
+        99 =>
+        {
+            var control := peek()
+            at += 1
+            return control & 31
+        }
+        120 =>
+        {
+            var code := hexadecimal(2)
+            return code < 0 ? letter : code
+        }
+        117 =>
+        {
+            var code := hexadecimal(4)
+            return code < 0 ? letter : code
+        }
+        _ => { }
+    }
+    if (letter >= 48 && letter <= 55)
+    {
+        mut var number := letter - 48
+        while (peek() >= 48 && peek() <= 55 && number < 32)
+        {
+            number = number * 8 + peek() - 48
+            at += 1
+        }
+        return number
+    }
+    return letter
+}
+
+function choice(): Node
+{
+    mut var items: Node[] = [sequence()]
+    while (peek() == 124)
+    {
+        at += 1
+        items.push(sequence())
+    }
+    return items.length == 1 ? items[0] : .Choice(items)
+}
+
+function sequence(): Node
+{
+    mut var items: Node[] = []
+    while (at < text.length && peek() != 124 && peek() != 41 && problem.isEmpty)
+    {
+        var firstGroup := groupCount + 1
+        var item := atom()
+        items.push(quantified(item, firstGroup))
+    }
+    return items.length == 1 ? items[0] : .Sequence(items)
+}
+
+function number(): int
+{
+    mut var value := 0
+    while (peek() >= 48 && peek() <= 57)
+    {
+        value = (value * 10 + peek() - 48).min(1_000_000)
+        at += 1
+    }
+    return value
+}
+
+function quantified(item: Node, firstGroup: int): Node
+{
+    mut var least := 0
+    mut var most := -1
+    switch (peek())
+    {
+        42 => at += 1
+        43 =>
+        {
+            at += 1
+            least = 1
+        }
+        63 =>
+        {
+            at += 1
+            most = 1
+        }
+        123 =>
+        {
+            var before := at
+            at += 1
+            var digit := peek() >= 48 && peek() <= 57
+            least = number()
+            most = least
+            if (peek() == 44)
+            {
+                at += 1
+                most = peek() == 125 ? -1 : number()
+            }
+            if (!digit || peek() != 125)
+            {
+                at = before
+                return item
+            }
+            at += 1
+        }
+        _ => return item
+    }
+    mut var greedy := true
+    if (peek() == 63)
+    {
+        at += 1
+        greedy = false
+    }
+    return .Repeat([item], least, most, greedy, firstGroup, groupCount)
+}
+
+function atom(): Node
+{
+    var unit := peek()
+    at += 1
+    switch (unit)
+    {
+        94 => return .Start
+        36 => return .End
+        46 => return .Any
+        91 => return bracket()
+        40 => return group()
+        42 or 43 or 63 =>
+        {
+            problem = "Nothing to repeat"
+            return .Empty
+        }
+        92 =>
+        {
+            var letter := peek()
+            var ranges := classRange(letter)
+            if (ranges != null)
+            {
+                at += 1
+                return .Class(newClass(ranges, false))
+            }
+            if (letter == 98 || letter == 66)
+            {
+                at += 1
+                return .Boundary(letter == 66)
+            }
+            if (letter >= 49 && letter <= 57)
+            {
+                var before := at
+                var index := number()
+                if (index <= totalGroups())
+                {
+                    return .Back(index)
+                }
+                at = before
+            }
+            return unitNode(escapedUnit())
+        }
+        _ => return unitNode(unit)
+    }
+}
+
+// How many groups the whole pattern has.
+function totalGroups(): int
+{
+    mut var count := 0
+    mut var inside := false
+    mut var i := 0
+    while (i < text.length)
+    {
+        if (text[i] == 92)
+        {
+            i += 1
+        }
+        else if (text[i] == 91)
+        {
+            inside = true
+        }
+        else if (text[i] == 93)
+        {
+            inside = false
+        }
+        else if (text[i] == 40 && !inside && (i + 1 >= text.length || text[i + 1] != 63))
+        {
+            count += 1
+        }
+        i += 1
+    }
+    return count
+}
+
+function unitNode(unit: int): Node
+{
+    if (ignoreCase && (upper(unit) != unit || (unit < 256 && unit >= 65 && unit <= 90) || unit > 127))
+    {
+        return .Class(newClass([unit, unit], false))
+    }
+    return .Unit(unit)
+}
+
+function group(): Node
+{
+    mut var result: Node = .Empty
+    if (peek() == 63)
+    {
+        var kind := peek(1)
+        at += 2
+        if (kind == 58)
+        {
+            result = choice()
+        }
+        else if (kind == 61 || kind == 33)
+        {
+            result = .Look([choice()], kind == 33)
+        }
+        else
+        {
+            problem = "Invalid group"
+        }
+    }
+    else
+    {
+        groupCount += 1
+        var index := groupCount
+        result = .Group([choice()], index)
+    }
+    if (peek() != 41)
+    {
+        problem = "Unterminated group"
+    }
+    at += 1
+    return result
+}
+
+function bracket(): Node
+{
+    mut var ranges: int[] = []
+    var negative := peek() == 94
+    if (negative)
+    {
+        at += 1
+    }
+    while (peek() != 93)
+    {
+        if (at >= text.length)
+        {
+            problem = "Unterminated character class"
+            return .Empty
+        }
+        var from := classUnit()
+        if (from == null)
+        {
+            ranges += classRange(text[at - 1]) ?? []
+        }
+        else if (peek() == 45 && peek(1) != 93 && peek(1) >= 0)
+        {
+            at += 1
+            var to := classUnit()
+            if (to == null)
+            {
+                ranges += [from, from, 45, 45] + (classRange(text[at - 1]) ?? [])
+            }
+            else if (to < from)
+            {
+                problem = "Range out of order in character class"
+            }
+            else
+            {
+                ranges += [from, to]
+            }
+        }
+        else
+        {
+            ranges += [from, from]
+        }
+    }
+    at += 1
+    return .Class(newClass(ranges, negative))
+}
+
+// One character of a class, or null for `\d` and the like.
+function classUnit(): int?
+{
+    var unit := peek()
+    at += 1
+    if (unit != 92) { return unit }
+    if (classRange(peek()) != null)
+    {
+        at += 1
+        return null
+    }
+    if (peek() == 98)
+    {
+        at += 1
+        return 8
+    }
+    return escapedUnit()
+}
+
+// Programs. An instruction is its number and its operands:
+//   0 match; 1 unit; 2 any; 3 class; 4 try the next, then go to; 5 go to; 6 save group edge;
+//   7 start; 8 end; 9 boundary (negative); 10 back reference; 11 look ahead (negative, after);
+//   12 forget groups (first, last); 13 repeat one unit (kind, value, least, most, greedy);
+//   14 remember the place; 15 fail unless past the place remembered; 16 try going to, then the next
+
+mut var marks: int = 0
+
+function generate(node: Node)
+{
+    switch (node)
+    {
+        .Empty => { }
+        .Unit(code) => steps += [1, code]
+        .Any => steps.push(2)
+        .Class(index) => steps += [3, index]
+        .Sequence(items) =>
+        {
+            for (item in items)
+            {
+                generate(item)
+            }
+        }
+        .Choice(items) =>
+        {
+            mut var ends: int[] = []
+            for (item, i in items)
+            {
+                if (i == items.length - 1)
+                {
+                    generate(item)
+                    break
+                }
+                steps += [4, 0]
+                var other := steps.length - 1
+                generate(item)
+                steps += [5, 0]
+                ends.push(steps.length - 1)
+                steps[other] = steps.length
+            }
+            for (end in ends)
+            {
+                steps[end] = steps.length
+            }
+        }
+        .Repeat(items, least, most, greedy, firstGroup, lastGroup) => repeat(items[0], least, most, greedy, firstGroup, lastGroup)
+        .Group(items, index) =>
+        {
+            steps += [6, index * 2]
+            generate(items[0])
+            steps += [6, index * 2 + 1]
+        }
+        .Look(items, negative) =>
+        {
+            steps += [11, negative ? 1 : 0, 0]
+            var after := steps.length - 1
+            generate(items[0])
+            steps.push(0)
+            steps[after] = steps.length
+        }
+        .Back(index) => steps += [10, index]
+        .Start => steps.push(7)
+        .End => steps.push(8)
+        .Boundary(negative) => steps += [9, negative ? 1 : 0]
+    }
+}
+
+function repeat(item: Node, least: int, most: int, greedy: bool, firstGroup: int, lastGroup: int)
+{
+    var single := switch (item)
+    {
+        .Unit(_) => 1
+        .Any => 2
+        .Class(_) => 3
+        _ => 0
+    }
+    if (single > 0)
+    {
+        var operand := switch (item)
+        {
+            .Unit(code) => code
+            .Class(index) => index
+            _ => 0
+        }
+        steps += [13, single, operand, least, most, greedy ? 1 : 0]
+        return
+    }
+    var hasGroups := lastGroup >= firstGroup
+    for (_ in 0..<least)
+    {
+        if (hasGroups)
+        {
+            steps += [12, firstGroup, lastGroup]
+        }
+        generate(item)
+    }
+    if (most >= 0)
+    {
+        mut var exits: int[] = []
+        for (_ in least..<most)
+        {
+            steps += [greedy ? 4 : 16, 0]
+            exits.push(steps.length - 1)
+            if (hasGroups)
+            {
+                steps += [12, firstGroup, lastGroup]
+            }
+            generate(item)
+        }
+        for (exit in exits)
+        {
+            steps[exit] = steps.length
+        }
+        return
+    }
+    var mark := marks
+    marks += 1
+    var again := steps.length
+    steps += [greedy ? 4 : 16, 0]
+    var exit := steps.length - 1
+    if (hasGroups)
+    {
+        steps += [12, firstGroup, lastGroup]
+    }
+    steps += [14, mark]
+    generate(item)
+    steps += [15, mark, 5, again]
+    steps[exit] = steps.length
+}
+
+// Adds the units below 256 that `node` can start with to the class `into`; returns whether it can
+// match nothing.
+function firstUnits(node: Node, into: int): bool
+{
+    switch (node)
+    {
+        .Unit(code) =>
+        {
+            if (code < 256)
+            {
+                classes[into * 256 + code] = true
+            }
+            return false
+        }
+        .Any =>
+        {
+            for (i in 0..<256)
+            {
+                classes[into * 256 + i] = true
+            }
+            return false
+        }
+        .Class(index) =>
+        {
+            for (i in 0..<256)
+            {
+                if (classes[index * 256 + i])
+                {
+                    classes[into * 256 + i] = true
+                }
+            }
+            return false
+        }
+        .Sequence(items) =>
+        {
+            for (item in items)
+            {
+                if (!firstUnits(item, into))
+                {
+                    return false
+                }
+            }
+            return true
+        }
+        .Choice(items) =>
+        {
+            mut var empty := false
+            for (item in items)
+            {
+                if (firstUnits(item, into))
+                {
+                    empty = true
+                }
+            }
+            return empty
+        }
+        .Repeat(items, least, ..) => return firstUnits(items[0], into) || least == 0
+        .Group(items, _) => return firstUnits(items[0], into)
+        .Back(_) =>
+        {
+            for (i in 0..<256)
+            {
+                classes[into * 256 + i] = true
+            }
+            return true
+        }
+        _ => return true
+    }
+}
+
+/// The program for a pattern and its flags; throws a JavaScript error when they're wrong.
+function prepare(pattern: int, flags: int): int
+{
+    var key := memory.keyOf(memory.concat(memory.concat(flags, memory.fromText("/")), pattern))
+    var before := known[key] ?? -1
+    if (before >= 0)
+    {
+        return before
+    }
+    text = []
+    var start := memory.flatten(pattern)
+    for (i in 0..<memory.textLength(pattern))
+    {
+        text.push(memory.chars[start + i] as int)
+    }
+    var letters := memory.toText(flags)
+    ignoreCase = letters.contains("i")
+    multiline = letters.contains("m")
+    at = 0
+    groupCount = 0
+    problem = ""
+    var tree := choice()
+    if (problem.isEmpty && at < text.length)
+    {
+        problem = "Unmatched ')'"
+    }
+    if (!problem.isEmpty)
+    {
+        runtime.throwError(runtime.syntaxError, "Invalid regular expression: /{memory.toText(pattern)}/: {problem}")
+        return 0
+    }
+    var place := steps.length
+    generate(tree)
+    steps.push(0)
+    var first := newClass([], false)
+    var empty := firstUnits(tree, first)
+    var anchored := !multiline && switch (tree)
+    {
+        .Start => true
+        .Sequence(items) => items.length > 0 && items[0] is .Start
+        _ => false
+    }
+    programs.push(Program(start: place, groups: groupCount + 1, isGlobal: letters.contains("g"), ignoreCase: ignoreCase,
+        multiline: multiline, anchored: anchored, firstUnits: empty ? -1 : first))
+    known[key] = programs.length - 1
+    return programs.length - 1
+}
+
+// Matching
+
+/// Where each group of the last match started and ended, or -1.
+export mut var edges: int[] = []
+
+// Choices to go back to, two words each. The first one's low three bits say what it is: 0, where to
+// go on, with its place in the text; 1, a group edge and what it was; 2, a greedy repeat, with its
+// first place to stop and its last; 3, a mark and what it was; 4, a lazy repeat, with the place it
+// reached and the last it may.
+mut var choices: int[] = [0, 0, 0, 0]
+mut var choiceTop: int = 0
+mut var placeMarks: int[] = []
+
+function push(first: int, second: int)
+{
+    var top := choiceTop
+    if (top &+ 1 >= choices.length)
+    {
+        choices += choices
+    }
+    choices[top] = first
+    choices[top &+ 1] = second
+    choiceTop = top &+ 2
+}
+
+function isWordUnit(unit: int): bool => unit >= 97 && unit <= 122 || unit >= 65 && unit <= 90 || unit >= 48 && unit <= 57 || unit == 95
+
+function classHas(index: int, unit: int): bool => unit < 256 ? classes[index * 256 &+ unit] : inClass(classRanges[index], unit) != classNegative[index]
+
+// Runs the program from `start` at `from`; the text is `chars` from `low` to `high`. Returns where
+// the match ends, or -1.
+function run(start: int, from: int, low: int, high: int, isMultiline: bool, foldCase: bool): int
+{
+    var bottom := choiceTop
+    mut var pc := start
+    mut var place := from
+    while (true)
+    {
+        mut var ok := true
+        switch (steps[pc])
+        {
+            0 => return place
+            1 =>
+            {
+                if (place < high && memory.chars[place] as int == steps[pc &+ 1])
+                {
+                    place = place &+ 1
+                    pc = pc &+ 2
+                }
+                else
+                {
+                    ok = false
+                }
+            }
+            2 =>
+            {
+                if (place < high && !isLineEnd(memory.chars[place] as int))
+                {
+                    place = place &+ 1
+                    pc = pc &+ 1
+                }
+                else
+                {
+                    ok = false
+                }
+            }
+            3 =>
+            {
+                if (place < high && classHas(steps[pc &+ 1], memory.chars[place] as int))
+                {
+                    place = place &+ 1
+                    pc = pc &+ 2
+                }
+                else
+                {
+                    ok = false
+                }
+            }
+            4 =>
+            {
+                push(steps[pc &+ 1] << 3, place)
+                pc = pc &+ 2
+            }
+            5 => pc = steps[pc &+ 1]
+            6 =>
+            {
+                var edge := steps[pc &+ 1]
+                // With nothing to go back to, what it was won't matter.
+                if (choiceTop != bottom)
+                {
+                    push(edge << 3 | 1, edges[edge])
+                }
+                edges[edge] = place &- low
+                pc = pc &+ 2
+            }
+            7 =>
+            {
+                ok = place == low || isMultiline && isLineEnd(memory.chars[place - 1] as int)
+                pc = pc &+ 1
+            }
+            8 =>
+            {
+                ok = place == high || isMultiline && isLineEnd(memory.chars[place] as int)
+                pc = pc &+ 1
+            }
+            9 =>
+            {
+                var before := place > low && isWordUnit(memory.chars[place - 1] as int)
+                var after := place < high && isWordUnit(memory.chars[place] as int)
+                ok = (before != after) == (steps[pc &+ 1] == 0)
+                pc = pc &+ 2
+            }
+            10 =>
+            {
+                var group := steps[pc &+ 1]
+                var first := edges[group * 2]
+                var last := edges[group * 2 + 1]
+                if (first >= 0 && last >= 0)
+                {
+                    var length := last - first
+                    if (place + length > high)
+                    {
+                        ok = false
+                    }
+                    else
+                    {
+                        for (i in 0..<length)
+                        {
+                            var left := memory.chars[low + first + i] as int
+                            var right := memory.chars[place + i] as int
+                            if (left != right && !(foldCase && upper(left) == upper(right)))
+                            {
+                                ok = false
+                            }
+                        }
+                        if (ok)
+                        {
+                            place += length
+                        }
+                    }
+                }
+                pc = pc &+ 2
+            }
+            11 =>
+            {
+                var negative := steps[pc &+ 1] == 1
+                var saved := edges
+                var top := choiceTop
+                var matched := run(pc + 3, place, low, high, isMultiline, foldCase) >= 0
+                choiceTop = top
+                if (matched == negative)
+                {
+                    ok = false
+                }
+                if (negative || !matched)
+                {
+                    edges = saved
+                }
+                else
+                {
+                    // Going back past here forgets what the look ahead saved.
+                    for (edge in 0..<edges.length)
+                    {
+                        if (edges[edge] != saved[edge])
+                        {
+                            push(edge << 3 | 1, saved[edge])
+                        }
+                    }
+                }
+                pc = steps[pc &+ 2]
+            }
+            12 =>
+            {
+                for (edge in steps[pc &+ 1] * 2..<steps[pc &+ 2] * 2 + 2)
+                {
+                    if (edges[edge] >= 0)
+                    {
+                        push(edge << 3 | 1, edges[edge])
+                        edges[edge] = -1
+                    }
+                }
+                pc = pc &+ 3
+            }
+            13 =>
+            {
+                var least := steps[pc &+ 3]
+                var most := steps[pc &+ 4]
+                var greedy := steps[pc &+ 5] == 1
+                var limit := most < 0 || place + most > high ? high : place + most
+                var stop := span(steps[pc &+ 1], steps[pc &+ 2], place, greedy ? limit : (place + least).min(high))
+                if (stop - place < least)
+                {
+                    ok = false
+                }
+                else
+                {
+                    var first := place + least
+                    if (greedy)
+                    {
+                        if (stop > first)
+                        {
+                            push(pc << 3 | 2, first | stop << 32)
+                        }
+                        place = stop
+                    }
+                    else
+                    {
+                        if (stop < limit)
+                        {
+                            push(pc << 3 | 4, stop | limit << 32)
+                        }
+                        place = stop
+                    }
+                    pc = pc &+ 6
+                }
+            }
+            14 =>
+            {
+                var mark := steps[pc &+ 1]
+                push(mark << 3 | 3, placeMarks[mark])
+                placeMarks[mark] = place
+                pc = pc &+ 2
+            }
+            15 =>
+            {
+                ok = placeMarks[steps[pc &+ 1]] != place
+                pc = pc &+ 2
+            }
+            _ =>
+            {
+                push((pc &+ 2) << 3, place)
+                pc = steps[pc &+ 1]
+            }
+        }
+        while (!ok)
+        {
+            if (choiceTop == bottom)
+            {
+                return -1
+            }
+            choiceTop = choiceTop &- 2
+            var what := choices[choiceTop]
+            var value := choices[choiceTop &+ 1]
+            var index := what >> 3
+            switch (what & 7)
+            {
+                0 =>
+                {
+                    pc = index
+                    place = value
+                    ok = true
+                }
+                1 => edges[index] = value
+                2 =>
+                {
+                    // A greedy repeat gives back one, and as many more as can't be what comes next.
+                    var first := value & 0xFFFFFFFF
+                    mut var stop := (value >> 32) &- 1
+                    pc = index &+ 6
+                    if (steps[pc] == 1)
+                    {
+                        var wanted := steps[pc &+ 1]
+                        while (stop > first && memory.chars[stop] as int != wanted)
+                        {
+                            stop = stop &- 1
+                        }
+                    }
+                    if (stop > first)
+                    {
+                        choices[choiceTop &+ 1] = first | stop << 32
+                        choiceTop = choiceTop &+ 2
+                    }
+                    place = stop
+                    ok = true
+                }
+                3 => placeMarks[index] = value
+                _ =>
+                {
+                    // A lazy repeat takes one more.
+                    var stop := value & 0xFFFFFFFF
+                    var limit := value >> 32
+                    if (span(steps[index &+ 1], steps[index &+ 2], stop, stop + 1) > stop)
+                    {
+                        if (stop + 1 < limit)
+                        {
+                            choices[choiceTop &+ 1] = stop + 1 | limit << 32
+                            choiceTop = choiceTop &+ 2
+                        }
+                        place = stop + 1
+                        pc = index &+ 6
+                        ok = true
+                    }
+                }
+            }
+        }
+    }
+    return -1
+}
+
+function isLineEnd(unit: int): bool => unit == 10 || unit == 13 || unit == 0x2028 || unit == 0x2029
+
+// How far units of one kind go from `from`, up to `to`.
+function span(kind: int, value: int, from: int, to: int): int
+{
+    mut var place := from
+    if (kind == 1)
+    {
+        while (place < to && memory.chars[place] as int == value)
+        {
+            place = place &+ 1
+        }
+    }
+    else if (kind == 2)
+    {
+        while (place < to && !isLineEnd(memory.chars[place] as int))
+        {
+            place = place &+ 1
+        }
+    }
+    else
+    {
+        while (place < to && classHas(value, memory.chars[place] as int))
+        {
+            place = place &+ 1
+        }
+    }
+    return place
+}
+
+/// Looks for a match in a string from `from` on; fills `edges` in and returns whether there is one.
+export function search(program: int, subject: int, from: int): bool
+{
+    var info := programs[program]
+    var low := memory.flatten(subject)
+    var high := low + memory.textLength(subject)
+    var count := info.groups * 2
+    if (edges.length != count)
+    {
+        edges = []
+        for (_ in 0..<count)
+        {
+            edges.push(-1)
+        }
+    }
+    while (placeMarks.length < marks)
+    {
+        placeMarks.push(-1)
+    }
+    mut var place := low + from
+    var first := info.firstUnits
+    while (place <= high)
+    {
+        if (first >= 0)
+        {
+            // A match can't start with just anything: go on to where it might.
+            var row := first * 256
+            while (place < high)
+            {
+                var unit := memory.chars[place] as int
+                if (unit >= 256 || classes[row &+ unit])
+                {
+                    break
+                }
+                place = place &+ 1
+            }
+            if (place == high)
+            {
+                return false
+            }
+        }
+        for (i in 2..<count)
+        {
+            edges[i] = -1
+        }
+        choiceTop = 0
+        var end := run(info.start, place, low, high, info.multiline, info.ignoreCase)
+        if (end >= 0)
+        {
+            edges[0] = place - low
+            edges[1] = end - low
+            return true
+        }
+        if (info.anchored)
+        {
+            return false
+        }
+        place += 1
+    }
+    return false
+}
+
+// Objects
+
+export function isGlobal(cell: int): bool => programs[memory.heap[cell + 3]].isGlobal
+
+export function programOf(cell: int): int => memory.heap[cell + 3]
+
+export function sourceOf(cell: int): int => memory.heap[cell + 4]
+
+export function flagText(cell: int): string
+{
+    var info := programs[memory.heap[cell + 3]]
+    return "{info.isGlobal ? "g" : ""}{info.ignoreCase ? "i" : ""}{info.multiline ? "m" : ""}"
+}
+
+/// A new `RegExp`. Its slots are the program, the source, then `lastIndex`.
+export function create(pattern: int, flags: int): int
+{
+    var program := prepare(pattern, flags)
+    if (runtime.failed)
+    {
+        return memory.undefinedValue
+    }
+    var cell := memory.newObject(memory.kindRegExp, memory.rootShape(runtime.regexpProto, 2, 5))
+    memory.heap[cell + 3] = program
+    memory.heap[cell + 4] = pattern
+    memory.addProperty(cell, parser.atomLastIndex, 0, memory.hiddenFlag)
+    return memory.objectTag | cell
+}
+
+/// The text of a group of the last match, or `undefined`.
+export function groupText(subject: int, group: int): int
+{
+    var from := edges[group * 2]
+    var to := edges[group * 2 + 1]
+    return from < 0 || to < 0 ? memory.undefinedValue : memory.substring(subject, from, to)
+}
+
+/// What `exec` gives for the last match: the groups, `index` and `input`.
+export function matchArray(subject: int): int
+{
+    var cell := memory.newArray()
+    memory.reserveElements(cell, edges.length / 2)
+    for (group in 0..<edges.length / 2)
+    {
+        memory.putElement(cell, group, groupText(subject, group))
+    }
+    memory.addProperty(cell, parser.atomIndex, edges[0], 0)
+    memory.addProperty(cell, parser.atomInput, subject, 0)
+    return memory.objectTag | cell
+}

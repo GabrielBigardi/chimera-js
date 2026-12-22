@@ -1,0 +1,1477 @@
+/// Turns JavaScript source into a syntax tree. The tree is flat: a node is a number, and `kinds`,
+/// `first`, `second` and `third` hold its parts; a list of nodes is a place in `extra`, where its
+/// length comes first. Each name remembers the scope it was used in, so once a script is parsed
+/// `resolve` can tell which variables inner functions capture.
+import memory
+
+export enum SyntaxError impl Error
+{
+    At(text: string, line: int)
+
+    message: string => switch (this)
+    {
+        .At(text, line) => "{text} (line {line})"
+    }
+}
+
+export var nodeNumber: int = 1
+export var nodeString: int = 2
+export var nodeName: int = 3
+export var nodeThis: int = 4
+export var nodeConstant: int = 5
+export var nodeRegExp: int = 6
+export var nodeArray: int = 7
+export var nodeObject: int = 8
+export var nodeFunction: int = 9
+export var nodeUnary: int = 10
+export var nodeUpdate: int = 11
+export var nodeBinary: int = 12
+export var nodeLogical: int = 13
+export var nodeAssign: int = 14
+export var nodeConditional: int = 15
+export var nodeCall: int = 16
+export var nodeNew: int = 17
+export var nodeMember: int = 18
+export var nodeIndex: int = 19
+export var nodeSequence: int = 20
+export var nodeSpread: int = 21
+export var nodeVar: int = 30
+export var nodeExpression: int = 31
+export var nodeIf: int = 32
+export var nodeFor: int = 33
+export var nodeForIn: int = 34
+export var nodeWhile: int = 35
+export var nodeDoWhile: int = 36
+export var nodeReturn: int = 37
+export var nodeBreak: int = 38
+export var nodeContinue: int = 39
+export var nodeThrow: int = 40
+export var nodeTry: int = 41
+export var nodeSwitch: int = 42
+export var nodeBlock: int = 43
+export var nodeLabeled: int = 44
+export var nodeEmpty: int = 45
+
+export mut var kinds: int[] = [0]
+export mut var first: int[] = [0]
+export mut var second: int[] = [0]
+export mut var third: int[] = [0]
+export mut var extra: int[] = [0]
+
+/// A function as written. Its variables are in its scope and the scopes of its `catch` blocks.
+export struct FunctionInfo
+{
+    name: int
+    isArrow: bool
+    /// Whether the name is only visible inside, as a function expression's is.
+    ownName: bool
+    outer: int
+    scope: int
+    parameters: int[] = []
+    rest: int = 0
+    body: int = 0
+    /// Function declarations, which exist before the body runs.
+    hoisted: int[] = []
+    usesThis: bool = false
+    /// Every variable the function declares.
+    variables: int[] = []
+}
+
+export mut var functions: FunctionInfo[] = []
+export mut var scopeParent: int[] = []
+export mut var scopeFunction: int[] = []
+export mut var scopeNames: Map<int, int>[] = []
+
+/// Each variable's name, function and whether an inner function uses it.
+export mut var variableName: int[] = []
+export mut var variableFunction: int[] = []
+export mut var variableCaptured: bool[] = []
+mut var names: int[] = []
+
+// Atoms with fixed numbers: `startNames` makes them in this order.
+var fixedNames: string = "break case catch continue debugger default delete do else finally for function if in instanceof new return switch this throw try typeof var void while with null true false const let class undefined arguments prototype length constructor name message toString valueOf index input lastIndex source global ignoreCase multiline stack callee"
+export var atomThis: int = 19
+export var atomUndefined: int = 33
+export var atomArguments: int = 34
+export var atomPrototype: int = 35
+export var atomLength: int = 36
+export var atomConstructor: int = 37
+export var atomName: int = 38
+export var atomMessage: int = 39
+export var atomToString: int = 40
+export var atomValueOf: int = 41
+export var atomIndex: int = 42
+export var atomInput: int = 43
+export var atomLastIndex: int = 44
+export var atomSource: int = 45
+export var atomGlobal: int = 46
+export var atomIgnoreCase: int = 47
+export var atomMultiline: int = 48
+export var atomStack: int = 49
+export var atomCallee: int = 50
+
+export function startNames()
+{
+    for (word, index in fixedNames.split(" "))
+    {
+        assert(memory.atomOf(word) == index + 1)
+    }
+}
+
+// Tokens. Punctuation is its characters packed into a number, the first in the low byte.
+
+var tokenEnd: int = 0
+var tokenNumber: int = 1
+var tokenString: int = 2
+var tokenWord: int = 3
+var tokenPunctuation: int = 4
+
+mut var base: int = 0
+mut var size: int = 0
+mut var at: int = 0
+mut var token: int = 0
+mut var value: int = 0
+mut var tokenStart: int = 0
+mut var newLine: bool = false
+mut var current: int = 0
+mut var scope: int = 0
+
+var openRound: int = 0x28
+var closeRound: int = 0x29
+var openSquare: int = 0x5B
+var closeSquare: int = 0x5D
+var openCurly: int = 0x7B
+var closeCurly: int = 0x7D
+var comma: int = 0x2C
+var semicolon: int = 0x3B
+var colon: int = 0x3A
+var question: int = 0x3F
+var dot: int = 0x2E
+var dots: int = 0x2E2E2E
+var equals: int = 0x3D
+var arrow: int = 0x3E3D
+
+function codeAt(place: int): int => place < size ? memory.chars[base &+ place] as int : -1
+
+// Always throws; the result only lets a call stand where a value goes.
+function fail(text: string): int
+{
+    mut var line := 1
+    for (i in 0..<tokenStart)
+    {
+        if (codeAt(i) == 10)
+        {
+            line += 1
+        }
+    }
+    throw SyntaxError.At(text, line)
+}
+
+export function isWordStart(code: int): bool =>
+    code >= 97 && code <= 122 || code >= 65 && code <= 90 || code == 95 || code == 36 ||
+    code >= 128 && code != 0xA0 && code != 0x2028 && code != 0x2029 && code != 0xFEFF
+
+function isDigit(code: int): bool => code >= 48 && code <= 57
+
+function hexDigit(code: int): int
+{
+    if (code >= 48 && code <= 57)
+    {
+        return code - 48
+    }
+    if (code >= 97 && code <= 102)
+    {
+        return code - 87
+    }
+    if (code >= 65 && code <= 70)
+    {
+        return code - 55
+    }
+    return -1
+}
+
+function next()
+{
+    newLine = false
+    // Spaces and comments.
+    while (true)
+    {
+        var code := codeAt(at)
+        if (code == 10 || code == 13 || code == 0x2028 || code == 0x2029)
+        {
+            newLine = true
+            at += 1
+        }
+        else if (code == 32 || code == 9 || code == 11 || code == 12 || code == 0xA0 ||
+            code == 0xFEFF)
+        {
+            at += 1
+        }
+        else if (code == 47 && codeAt(at + 1) == 47)
+        {
+            while (codeAt(at) != 10 && at < size)
+            {
+                at += 1
+            }
+        }
+        else if (code == 47 && codeAt(at + 1) == 42)
+        {
+            at += 2
+            while (at < size && !(codeAt(at) == 42 && codeAt(at + 1) == 47))
+            {
+                if (codeAt(at) == 10)
+                {
+                    newLine = true
+                }
+                at += 1
+            }
+            at += 2
+        }
+        else
+        {
+            break
+        }
+    }
+    tokenStart = at
+    var code := codeAt(at)
+    if (code < 0)
+    {
+        token = tokenEnd
+        value = 0
+        return
+    }
+    if (isWordStart(code))
+    {
+        mut var end := at + 1
+        while (isWordStart(codeAt(end)) || isDigit(codeAt(end)))
+        {
+            end += 1
+        }
+        token = tokenWord
+        value = memory.keyOf(memory.newString(base + at, end - at))
+        at = end
+        return
+    }
+    if (isDigit(code) || code == 46 && isDigit(codeAt(at + 1)))
+    {
+        token = tokenNumber
+        value = readNumber()
+        return
+    }
+    if (code == 34 || code == 39)
+    {
+        token = tokenString
+        value = readString(code)
+        return
+    }
+    token = tokenPunctuation
+    value = readPunctuation(code)
+}
+
+function readNumber(): int
+{
+    var start := at
+    if (codeAt(at) == 48 && (codeAt(at + 1) | 32) == 120)
+    {
+        at += 2
+        mut var number := 0.0
+        while (hexDigit(codeAt(at)) >= 0)
+        {
+            number = number * 16.0 + hexDigit(codeAt(at)) as float
+            at += 1
+        }
+        return memory.fromFloat(number)
+    }
+    while (isDigit(codeAt(at)))
+    {
+        at += 1
+    }
+    if (codeAt(at) == 46)
+    {
+        at += 1
+        while (isDigit(codeAt(at)))
+        {
+            at += 1
+        }
+    }
+    if ((codeAt(at) | 32) == 101)
+    {
+        at += 1
+        if (codeAt(at) == 43 || codeAt(at) == 45)
+        {
+            at += 1
+        }
+        while (isDigit(codeAt(at)))
+        {
+            at += 1
+        }
+    }
+    mut var text := memory.toText(memory.newString(base + start, at - start))
+    if (text.startsWith("."))
+    {
+        text = "0" + text
+    }
+    text = text.replace(".e", ".0e").replace(".E", ".0e")
+    if (text.endsWith("."))
+    {
+        text += "0"
+    }
+    return memory.fromFloat(float.parse(text) ?? fail("invalid number") as float)
+}
+
+function readString(quote: int): int
+{
+    var start := memory.charTop
+    at += 1
+    while (true)
+    {
+        var code := codeAt(at)
+        if (code < 0 || code == 10)
+        {
+            fail("unterminated string")
+        }
+        at += 1
+        if (code == quote)
+        {
+            break
+        }
+        if (code != 92)
+        {
+            memory.addChar(code)
+            continue
+        }
+        var escaped := codeAt(at)
+        at += 1
+        switch (escaped)
+        {
+            110 => memory.addChar(10)
+            116 => memory.addChar(9)
+            114 => memory.addChar(13)
+            98 => memory.addChar(8)
+            102 => memory.addChar(12)
+            118 => memory.addChar(11)
+            13 =>
+            {
+                if (codeAt(at) == 10)
+                {
+                    at += 1
+                }
+            }
+            10 => { }
+            120 or 117 =>
+            {
+                mut var number := 0
+                for (_ in 0..<(escaped == 120 ? 2 : 4))
+                {
+                    var digit := hexDigit(codeAt(at))
+                    if (digit < 0)
+                    {
+                        fail("invalid escape")
+                    }
+                    number = number * 16 + digit
+                    at += 1
+                }
+                memory.addChar(number)
+            }
+            _ =>
+            {
+                if (escaped >= 48 && escaped < 56)
+                {
+                    mut var number := escaped - 48
+                    while (codeAt(at) >= 48 && codeAt(at) < 56 && number < 32)
+                    {
+                        number = number * 8 + codeAt(at) - 48
+                        at += 1
+                    }
+                    memory.addChar(number)
+                }
+                else
+                {
+                    memory.addChar(escaped)
+                }
+            }
+        }
+    }
+    var text := memory.endText(start)
+    // Every string in the source is the text of its key, so it's kept, and equal ones are one.
+    var key := memory.keyOf(text)
+    if (key > 0)
+    {
+        return memory.atomText[key]
+    }
+    memory.held.push(text)
+    return text
+}
+
+function readPunctuation(code: int): int
+{
+    at += 1
+    mut var packed := code
+    mut var shift := 8
+    while (shift < 32)
+    {
+        var following := codeAt(at)
+        var longer := packed | (following << shift)
+        var known := following > 0 && switch (longer)
+        {
+            0x3D3D or 0x3D21 or 0x3D3C or 0x3D3E or 0x2626 or 0x7C7C or 0x2B2B or 0x2D2D => true
+            0x3D2B or 0x3D2D or 0x3D2A or 0x3D2F or 0x3D25 or 0x3D26 or 0x3D7C or 0x3D5E => true
+            0x3C3C or 0x3E3E or 0x3E3D => true
+            0x3D3D3D or 0x3D3D21 or 0x3E3E3E or 0x3D3C3C or 0x3D3E3E or 0x2E2E2E => true
+            0x3D3E3E3E => true
+            0x2E2E => codeAt(at + 1) == 46
+            _ => false
+        }
+        if (!known)
+        {
+            break
+        }
+        packed = longer
+        shift += 8
+        at += 1
+    }
+    return packed
+}
+
+function isPunctuation(code: int): bool => token == tokenPunctuation && value == code
+
+function isWord(atom: int): bool => token == tokenWord && value == atom
+
+function take(code: int): bool
+{
+    if (!isPunctuation(code))
+    {
+        return false
+    }
+    next()
+    return true
+}
+
+function expect(code: int)
+{
+    if (!take(code))
+    {
+        fail("expected `{char.fromCode(code & 0xFF) ?? '?'}`")
+    }
+}
+
+function takeWord(atom: int): bool
+{
+    if (!isWord(atom))
+    {
+        return false
+    }
+    next()
+    return true
+}
+
+function identifier(): int
+{
+    if (token != tokenWord || value <= 32)
+    {
+        fail("expected a name")
+    }
+    var atom := value
+    next()
+    return atom
+}
+
+function endStatement()
+{
+    if (take(semicolon) || newLine || token == tokenEnd || isPunctuation(closeCurly))
+    {
+        return
+    }
+    fail("expected `;`")
+}
+
+// The tree
+
+function node(kind: int, a: int = 0, b: int = 0, c: int = 0): int
+{
+    kinds.push(kind)
+    first.push(a)
+    second.push(b)
+    third.push(c)
+    return kinds.length - 1
+}
+
+function list(items: int[]): int
+{
+    extra.push(items.length)
+    var place := extra.length - 1
+    extra += items
+    return place
+}
+
+function newScope(owner: int): int
+{
+    scopeParent.push(scope)
+    scopeFunction.push(owner)
+    scopeNames.push([:])
+    return scopeParent.length - 1
+}
+
+/// Adds a variable to a scope, unless it's there already.
+export function declare(place: int, atom: int): int
+{
+    var known := scopeNames[place][atom] ?? -1
+    if (known >= 0)
+    {
+        return known
+    }
+    variableName.push(atom)
+    variableFunction.push(scopeFunction[place])
+    variableCaptured.push(false)
+    scopeNames[place][atom] = variableName.length - 1
+    functions[scopeFunction[place]].variables.push(variableName.length - 1)
+    return variableName.length - 1
+}
+
+function nameNode(atom: int): int
+{
+    if (atom == atomUndefined)
+    {
+        return node(nodeConstant, memory.undefinedValue)
+    }
+    var made := node(nodeName, atom, scope)
+    names.push(made)
+    return made
+}
+
+/// Parses a script; its function comes first in `functions` from where that ended.
+export function parse(source: int, givesValue: bool = false): int
+{
+    base = memory.flatten(source)
+    size = memory.textLength(source)
+    at = 0
+    names = []
+    scope = -1
+    var script := functions.length
+    var outside := newScope(script)
+    functions.push(FunctionInfo(name: 0, isArrow: false, ownName: false, outer: -1, scope: outside))
+    current = script
+    scope = outside
+    next()
+    mut var statements: int[] = []
+    while (token != tokenEnd)
+    {
+        statements.push(statement())
+    }
+    // `eval` gives the value of its last statement, when that's an expression.
+    if (givesValue && statements.length > 0 && kinds[statements.last ?? 0] == nodeExpression)
+    {
+        kinds[statements.last ?? 0] = nodeReturn
+    }
+    functions[script].body = list(statements)
+    resolve()
+    return script
+}
+
+/// The variable a name in `from` refers to, or -1 for a global one.
+export function lookup(from: int, atom: int): int
+{
+    mut var place := from
+    while (place >= 0)
+    {
+        var known := scopeNames[place][atom] ?? -1
+        if (known >= 0)
+        {
+            return known
+        }
+        place = scopeParent[place]
+    }
+    return -1
+}
+
+// Marks captured variables, and gives functions that use `arguments`, or whose arrows use `this`,
+// a variable for it.
+function resolve()
+{
+    for (name in names)
+    {
+        var atom := first[name]
+        var user := scopeFunction[second[name]]
+        if (atom == atomArguments || atom == atomThis)
+        {
+            mut var owner := user
+            while (functions[owner].isArrow)
+            {
+                owner = functions[owner].outer
+            }
+            if (functions[owner].outer >= 0 || atom == atomThis)
+            {
+                if (lookup(second[name], atom) < 0 || atom == atomArguments &&
+                    variableFunction[lookup(second[name], atom)] != owner)
+                {
+                    declare(functions[owner].scope, atom)
+                }
+                if (atom == atomThis)
+                {
+                    functions[owner].usesThis = true
+                }
+            }
+        }
+        var variable := lookup(second[name], atom)
+        if (variable >= 0 && variableFunction[variable] != user)
+        {
+            variableCaptured[variable] = true
+        }
+    }
+}
+
+// Statements
+
+function statement(): int
+{
+    if (token == tokenPunctuation)
+    {
+        if (value == openCurly)
+        {
+            return block()
+        }
+        if (value == semicolon)
+        {
+            next()
+            return node(nodeEmpty)
+        }
+    }
+    if (token == tokenWord && value <= 32)
+    {
+        switch (value)
+        {
+            23 =>
+            {
+                var made := variables(false)
+                endStatement()
+                return made
+            }
+            12 =>
+            {
+                next()
+                var atom := identifier()
+                var made := functionRest(atom, false)
+                functions[current].hoisted.push(made)
+                declare(functions[current].scope, atom)
+                return node(nodeEmpty)
+            }
+            13 =>
+            {
+                next()
+                expect(openRound)
+                var test := expression()
+                expect(closeRound)
+                var then := statement()
+                var otherwise := takeWord(9) ? statement() : 0
+                return node(nodeIf, test, then, otherwise)
+            }
+            11 => return forStatement()
+            25 =>
+            {
+                next()
+                expect(openRound)
+                var test := expression()
+                expect(closeRound)
+                return node(nodeWhile, test, statement())
+            }
+            8 =>
+            {
+                next()
+                var body := statement()
+                if (!takeWord(25))
+                {
+                    fail("expected `while`")
+                }
+                expect(openRound)
+                var test := expression()
+                expect(closeRound)
+                take(semicolon)
+                return node(nodeDoWhile, body, test)
+            }
+            17 =>
+            {
+                next()
+                var result := newLine || isPunctuation(semicolon) || isPunctuation(closeCurly) ||
+                    token == tokenEnd ? 0 : expression()
+                endStatement()
+                return node(nodeReturn, result)
+            }
+            1 or 4 =>
+            {
+                var kind := value == 1 ? nodeBreak : nodeContinue
+                next()
+                mut var label := 0
+                if (!newLine && token == tokenWord && value > 32)
+                {
+                    label = identifier()
+                }
+                endStatement()
+                return node(kind, label)
+            }
+            20 =>
+            {
+                next()
+                var thrown := expression()
+                endStatement()
+                return node(nodeThrow, thrown)
+            }
+            21 => return tryStatement()
+            18 => return switchStatement()
+            5 =>
+            {
+                next()
+                endStatement()
+                return node(nodeEmpty)
+            }
+            26 or 30 or 31 or 32 => return fail("`{memory.toText(memory.atomText[value])}` isn't supported")
+            _ => { }
+        }
+    }
+    var test := expression()
+    if (kinds[test] == nodeName && isPunctuation(colon))
+    {
+        next()
+        return node(nodeLabeled, first[test], statement())
+    }
+    endStatement()
+    return node(nodeExpression, test)
+}
+
+function block(): int
+{
+    expect(openCurly)
+    mut var statements: int[] = []
+    while (!isPunctuation(closeCurly))
+    {
+        if (token == tokenEnd)
+        {
+            fail("expected `\}`")
+        }
+        statements.push(statement())
+    }
+    next()
+    return node(nodeBlock, list(statements))
+}
+
+// `var a = 1, b`: a list of names and starting values.
+function variables(inFor: bool): int
+{
+    next()
+    mut var items: int[] = []
+    do
+    {
+        var atom := identifier()
+        if (functions[current].outer >= 0)
+        {
+            declare(functions[current].scope, atom)
+        }
+        else
+        {
+            declare(functions[current].scope, atom)
+        }
+        items.push(nameNode(atom))
+        items.push(take(equals) ? assignment(inFor) : 0)
+    }
+    while (take(comma))
+    return node(nodeVar, list(items))
+}
+
+function forStatement(): int
+{
+    next()
+    expect(openRound)
+    mut var start := 0
+    if (isWord(23))
+    {
+        start = variables(true)
+        if (isWord(14))
+        {
+            next()
+            var target := extra[first[start] + 1]
+            var object := expression()
+            expect(closeRound)
+            return node(nodeForIn, target, object, statement())
+        }
+    }
+    else if (!isPunctuation(semicolon))
+    {
+        start = sequence(true)
+        if (isWord(14))
+        {
+            next()
+            var object := expression()
+            expect(closeRound)
+            return node(nodeForIn, start, object, statement())
+        }
+        start = node(nodeExpression, start)
+    }
+    expect(semicolon)
+    var test := isPunctuation(semicolon) ? 0 : expression()
+    expect(semicolon)
+    var update := isPunctuation(closeRound) ? 0 : expression()
+    expect(closeRound)
+    var body := statement()
+    return node(nodeFor, start, test, list([update, body]))
+}
+
+function tryStatement(): int
+{
+    next()
+    var body := block()
+    mut var handler := 0
+    if (takeWord(3))
+    {
+        expect(openRound)
+        var atom := identifier()
+        expect(closeRound)
+        var outside := scope
+        scope = newScope(current)
+        declare(scope, atom)
+        var name := nameNode(atom)
+        handler = list([name, block()])
+        scope = outside
+    }
+    var last := takeWord(10) ? block() : 0
+    if (handler == 0 && last == 0)
+    {
+        fail("expected `catch` or `finally`")
+    }
+    return node(nodeTry, body, handler, last)
+}
+
+function switchStatement(): int
+{
+    next()
+    expect(openRound)
+    var subject := expression()
+    expect(closeRound)
+    expect(openCurly)
+    // Each case is its value, or -1 for `default`, and its statements.
+    mut var cases: int[] = []
+    while (!take(closeCurly))
+    {
+        if (takeWord(6))
+        {
+            cases.push(-1)
+        }
+        else
+        {
+            if (!takeWord(2))
+            {
+                fail("expected `case`")
+            }
+            cases.push(expression())
+        }
+        expect(colon)
+        mut var statements: int[] = []
+        while (!isWord(2) && !isWord(6) && !isPunctuation(closeCurly))
+        {
+            statements.push(statement())
+        }
+        cases.push(list(statements))
+    }
+    return node(nodeSwitch, subject, list(cases))
+}
+
+// Functions
+
+function begin(atom: int, isArrow: bool, ownName: bool): int
+{
+    var index := functions.length
+    var place := newScope(index)
+    functions.push(FunctionInfo(
+        name: atom,
+        isArrow: isArrow,
+        ownName: ownName,
+        outer: current,
+        scope: place,
+    ))
+    current = index
+    scope = place
+    return index
+}
+
+function finish(index: int)
+{
+    current = functions[index].outer
+    scope = scopeParent[functions[index].scope]
+}
+
+// The parameters and body of a function whose name was read.
+function functionRest(atom: int, isExpression: bool): int
+{
+    var made := begin(atom, false, isExpression && atom != 0)
+    expect(openRound)
+    parameters(made)
+    expect(openCurly)
+    functionBody(made)
+    finish(made)
+    next()
+    return made
+}
+
+function parameters(made: int)
+{
+    while (!isPunctuation(closeRound))
+    {
+        var isRest := take(dots)
+        var atom := identifier()
+        declare(scope, atom)
+        if (isRest)
+        {
+            functions[made].rest = atom
+        }
+        else
+        {
+            functions[made].parameters.push(atom)
+        }
+        if (!take(comma))
+        {
+            break
+        }
+    }
+    expect(closeRound)
+    if (functions[made].ownName && (scopeNames[scope][functions[made].name] ?? -1) < 0)
+    {
+        declare(scope, functions[made].name)
+    }
+}
+
+function functionBody(made: int)
+{
+    mut var statements: int[] = []
+    while (!isPunctuation(closeCurly))
+    {
+        if (token == tokenEnd)
+        {
+            fail("expected `\}`")
+        }
+        statements.push(statement())
+    }
+    functions[made].body = list(statements)
+}
+
+// Whether an arrow function starts at the current `(`: names, commas and `)`, then `=>`.
+function startsArrow(): bool
+{
+    var (
+        savedAt,
+        savedToken,
+        savedValue,
+        savedStart,
+        savedLine,
+    ) := (at, token, value, tokenStart, newLine)
+    next()
+    mut var isArrow := false
+    while (true)
+    {
+        if (isPunctuation(closeRound))
+        {
+            next()
+            isArrow = isPunctuation(arrow)
+            break
+        }
+        take(dots)
+        if (token != tokenWord || value <= 32)
+        {
+            break
+        }
+        next()
+        if (!take(comma) && !isPunctuation(closeRound))
+        {
+            break
+        }
+    }
+    at = savedAt
+    token = savedToken
+    value = savedValue
+    tokenStart = savedStart
+    newLine = savedLine
+    return isArrow
+}
+
+function arrowFunction(single: int): int
+{
+    var made := begin(0, true, false)
+    if (single != 0)
+    {
+        declare(scope, single)
+        functions[made].parameters.push(single)
+    }
+    else
+    {
+        expect(openRound)
+        parameters(made)
+    }
+    expect(arrow)
+    if (take(openCurly))
+    {
+        functionBody(made)
+        finish(made)
+        next()
+    }
+    else
+    {
+        functions[made].body = list([node(nodeReturn, assignment(false))])
+        finish(made)
+    }
+    return node(nodeFunction, made)
+}
+
+// Expressions
+
+function expression(): int => sequence(false)
+
+function sequence(inFor: bool): int
+{
+    mut var left := assignment(inFor)
+    while (take(comma))
+    {
+        left = node(nodeSequence, left, assignment(inFor))
+    }
+    return left
+}
+
+function assignment(inFor: bool): int
+{
+    var left := conditional(inFor)
+    if (token != tokenPunctuation)
+    {
+        return left
+    }
+    var operation := switch (value)
+    {
+        0x3D => 0
+        0x3D2B => 1
+        0x3D2D => 2
+        0x3D2A => 3
+        0x3D2F => 4
+        0x3D25 => 5
+        0x3D26 => 6
+        0x3D7C => 7
+        0x3D5E => 8
+        0x3D3C3C => 9
+        0x3D3E3E => 10
+        0x3D3E3E3E => 11
+        _ => -1
+    }
+    if (operation < 0)
+    {
+        return left
+    }
+    if (kinds[left] != nodeName && kinds[left] != nodeMember && kinds[left] != nodeIndex)
+    {
+        fail("this can't be assigned")
+    }
+    next()
+    return node(nodeAssign, operation, left, assignment(inFor))
+}
+
+function conditional(inFor: bool): int
+{
+    var test := binary(1, inFor)
+    if (!take(question))
+    {
+        return test
+    }
+    var then := assignment(false)
+    expect(colon)
+    return node(nodeConditional, test, then, assignment(inFor))
+}
+
+// The current token as a binary operator: how tightly it binds times 32, plus its number.
+function binaryOperator(inFor: bool): int
+{
+    if (token == tokenWord)
+    {
+        if (value == 15)
+        {
+            return 7 * 32 + 20
+        }
+        return value == 14 && !inFor ? 7 * 32 + 21 : 0
+    }
+    if (token != tokenPunctuation)
+    {
+        return 0
+    }
+    return switch (value)
+    {
+        0x7C7C => 1 * 32
+        0x2626 => 2 * 32
+        0x7C => 3 * 32 + 7
+        0x5E => 4 * 32 + 8
+        0x26 => 5 * 32 + 6
+        0x3D3D => 6 * 32 + 12
+        0x3D21 => 6 * 32 + 13
+        0x3D3D3D => 6 * 32 + 14
+        0x3D3D21 => 6 * 32 + 15
+        0x3C => 7 * 32 + 16
+        0x3E => 7 * 32 + 17
+        0x3D3C => 7 * 32 + 18
+        0x3D3E => 7 * 32 + 19
+        0x3C3C => 8 * 32 + 9
+        0x3E3E => 8 * 32 + 10
+        0x3E3E3E => 8 * 32 + 11
+        0x2B => 9 * 32 + 1
+        0x2D => 9 * 32 + 2
+        0x2A => 10 * 32 + 3
+        0x2F => 10 * 32 + 4
+        0x25 => 10 * 32 + 5
+        _ => 0
+    }
+}
+
+function binary(tightness: int, inFor: bool): int
+{
+    mut var left := unary()
+    while (true)
+    {
+        var operation := binaryOperator(inFor)
+        if (operation == 0 || operation >> 5 < tightness)
+        {
+            return left
+        }
+        next()
+        var right := binary((operation >> 5) + 1, inFor)
+        if (operation < 96)
+        {
+            left = node(nodeLogical, operation == 32 ? 1 : 0, left, right)
+        }
+        else
+        {
+            left = node(nodeBinary, operation & 31, left, right)
+        }
+    }
+}
+
+// Unary operators: 1 `-`, 2 `+`, 3 `!`, 4 `~`, 5 `typeof`, 6 `void`, 7 `delete`.
+function unary(): int
+{
+    mut var operation := 0
+    if (token == tokenPunctuation)
+    {
+        if (value == 0x2B2B || value == 0x2D2D)
+        {
+            var change := value == 0x2B2B ? 1 : -1
+            next()
+            return node(nodeUpdate, change, unary(), 1)
+        }
+        operation = switch (value)
+        {
+            0x2D => 1
+            0x2B => 2
+            0x21 => 3
+            0x7E => 4
+            _ => 0
+        }
+    }
+    else if (token == tokenWord)
+    {
+        operation = switch (value)
+        {
+            22 => 5
+            24 => 6
+            7 => 7
+            _ => 0
+        }
+    }
+    if (operation == 0)
+    {
+        return postfix()
+    }
+    next()
+    var operand := unary()
+    if (operation == 1 && kinds[operand] == nodeNumber)
+    {
+        return node(nodeNumber, memory.fromFloat(-memory.toFloat(first[operand])))
+    }
+    return node(nodeUnary, operation, operand)
+}
+
+function postfix(): int
+{
+    var operand := call(primary())
+    if (token == tokenPunctuation && !newLine && (value == 0x2B2B || value == 0x2D2D))
+    {
+        var change := value == 0x2B2B ? 1 : -1
+        next()
+        return node(nodeUpdate, change, operand, 0)
+    }
+    return operand
+}
+
+function argumentList(): int
+{
+    expect(openRound)
+    mut var items: int[] = []
+    while (!isPunctuation(closeRound))
+    {
+        if (take(dots))
+        {
+            items.push(node(nodeSpread, assignment(false)))
+        }
+        else
+        {
+            items.push(assignment(false))
+        }
+        if (!take(comma))
+        {
+            break
+        }
+    }
+    expect(closeRound)
+    return list(items)
+}
+
+function member(object: int): int
+{
+    if (take(dot))
+    {
+        if (token != tokenWord)
+        {
+            fail("expected a property name")
+        }
+        var atom := value
+        next()
+        return node(nodeMember, object, atom)
+    }
+    if (take(openSquare))
+    {
+        var key := expression()
+        expect(closeSquare)
+        if (kinds[key] == nodeString)
+        {
+            var atom := memory.keyOf(first[key])
+            if (atom > 0)
+            {
+                return node(nodeMember, object, atom)
+            }
+        }
+        return node(nodeIndex, object, key)
+    }
+    return 0
+}
+
+function call(start: int): int
+{
+    mut var left := start
+    while (true)
+    {
+        var access := member(left)
+        if (access != 0)
+        {
+            left = access
+        }
+        else if (isPunctuation(openRound))
+        {
+            left = node(nodeCall, left, argumentList())
+        }
+        else
+        {
+            return left
+        }
+    }
+}
+
+function primary(): int
+{
+    var kind := token
+    var held := value
+    if (kind == tokenNumber)
+    {
+        next()
+        return node(nodeNumber, held)
+    }
+    if (kind == tokenString)
+    {
+        next()
+        return node(nodeString, held)
+    }
+    if (kind == tokenWord)
+    {
+        if (held > 32)
+        {
+            next()
+            if (isPunctuation(arrow) && !newLine)
+            {
+                return arrowFunction(held)
+            }
+            return nameNode(held)
+        }
+        switch (held)
+        {
+            19 =>
+            {
+                next()
+                if (functions[current].isArrow)
+                {
+                    return nameNode(atomThis)
+                }
+                functions[current].usesThis = true
+                return node(nodeThis)
+            }
+            27 =>
+            {
+                next()
+                return node(nodeConstant, memory.nullValue)
+            }
+            28 =>
+            {
+                next()
+                return node(nodeConstant, memory.trueValue)
+            }
+            29 =>
+            {
+                next()
+                return node(nodeConstant, memory.falseValue)
+            }
+            12 =>
+            {
+                next()
+                var atom := token == tokenWord ? identifier() : 0
+                return node(nodeFunction, functionRest(atom, true))
+            }
+            16 =>
+            {
+                next()
+                mut var callee := primary()
+                while (true)
+                {
+                    var access := member(callee)
+                    if (access == 0)
+                    {
+                        break
+                    }
+                    callee = access
+                }
+                return node(nodeNew, callee, isPunctuation(openRound) ? argumentList() : list([]))
+            }
+            _ => return fail("unexpected `{memory.toText(memory.atomText[held])}`")
+        }
+    }
+    if (kind == tokenPunctuation)
+    {
+        switch (held)
+        {
+            0x28 =>
+            {
+                if (startsArrow())
+                {
+                    return arrowFunction(0)
+                }
+                next()
+                var inside := expression()
+                expect(closeRound)
+                return inside
+            }
+            0x5B =>
+            {
+                next()
+                mut var items: int[] = []
+                while (!isPunctuation(closeSquare))
+                {
+                    if (isPunctuation(comma))
+                    {
+                        items.push(0)
+                    }
+                    else if (take(dots))
+                    {
+                        items.push(node(nodeSpread, assignment(false)))
+                    }
+                    else
+                    {
+                        items.push(assignment(false))
+                    }
+                    if (!take(comma))
+                    {
+                        break
+                    }
+                }
+                expect(closeSquare)
+                return node(nodeArray, list(items))
+            }
+            0x7B => return objectLiteral()
+            0x2F or 0x3D2F => return regularExpression()
+            _ => { }
+        }
+    }
+    return fail("unexpected token")
+}
+
+function objectLiteral(): int
+{
+    next()
+    // Each property is its key and its value.
+    mut var items: int[] = []
+    while (!isPunctuation(closeCurly))
+    {
+        if (token == tokenWord)
+        {
+            items.push(value)
+        }
+        else if (token == tokenString)
+        {
+            items.push(memory.keyOf(value))
+        }
+        else if (token == tokenNumber && memory.isInt(value) && value >= 0)
+        {
+            items.push(-1 - value)
+        }
+        else
+        {
+            fail("expected a property name")
+        }
+        next()
+        expect(colon)
+        items.push(assignment(false))
+        if (!take(comma))
+        {
+            break
+        }
+    }
+    expect(closeCurly)
+    return node(nodeObject, list(items))
+}
+
+function regularExpression(): int
+{
+    var start := tokenStart + 1
+    mut var end := start
+    mut var inClass := false
+    while (true)
+    {
+        var code := codeAt(end)
+        if (code < 0 || code == 10)
+        {
+            fail("unterminated regular expression")
+        }
+        if (code == 92)
+        {
+            end += 1
+        }
+        else if (code == 91)
+        {
+            inClass = true
+        }
+        else if (code == 93)
+        {
+            inClass = false
+        }
+        else if (code == 47 && !inClass)
+        {
+            break
+        }
+        end += 1
+    }
+    var pattern := memory.newString(base + start, end - start)
+    at = end + 1
+    while (isWordStart(codeAt(at)))
+    {
+        at += 1
+    }
+    var flags := memory.newString(base + end + 1, at - end - 1)
+    memory.held.push(pattern)
+    memory.held.push(flags)
+    next()
+    return node(nodeRegExp, pattern, flags)
+}

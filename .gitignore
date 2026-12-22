@@ -1,0 +1,9 @@
+/build/
+# Other engines to compare with.
+/engines/
+# Downloaded by suite/fetch.py, or built from that by suite/build.py and suite/checks.py.
+/suite/v8-v7/
+/suite/programs/
+/suite/quick/
+/suite/checks/
+__pycache__/

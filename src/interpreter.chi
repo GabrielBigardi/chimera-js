@@ -1,0 +1,2263 @@
+/// The loop that runs bytecode.
+///
+/// A call lays out the function, `this` and the arguments in registers one after another, and the
+/// function called uses them where they are: its register 0 is `this`. The register before that
+/// then holds its context. `frames` keeps what to go back to: two words for each call. The first has
+/// where to go on in its low 28 bits, then the function called and how it was called; the second is
+/// the caller's first register.
+import { doubleOffset, objectTag, stringTag, miscTag, undefinedValue, nullValue, falseValue, trueValue, holeValue, handleMask, protoBit, shapeMask, kindPlain, kindArray, kindFunction, kindNative, kindBound, kindArguments, heap, regs, isInt, isObject, isString, isNumber, truth, toFloat, fromFloat, boxed, bitsOf, fromBits } from memory
+import { code, fnStart, fnParameters, fnRegisters, fnClear, fnContext, fnSpecial, fnArguments, fnRest, fnSelf, fnQuick, fnHandlers, handlerFrom, handlerTo, handlerCode, handlerFunction } from compiler
+import { failed, exception, throwError, typeError, rangeError, referenceError } from runtime
+import builtins
+import compiler
+import memory
+import parser
+import regexp
+import runtime
+
+export mut var frames: int[] = []
+export mut var frameTop: int = 0
+
+/// The running function's first register, for code outside `run`.
+mut var currentFrame: int = 0
+
+/// Registers from here on are free, when that's past the running function's.
+export mut var scratch: int = 0
+mut var faultAt: int = 0
+
+/// How many slots objects a function constructs should have room for.
+mut var fnSlots: int[] = []
+mut var enteredContext: int = 0
+mut var argumentsShape: int = 0
+
+var entryFlag: int = 1
+var constructFlag: int = 2
+
+export function start()
+{
+    for (_ in 0..<1024)
+    {
+        frames.push(0)
+    }
+    // An error jumps to the first instruction, which finds its handler.
+    code.push(0)
+}
+
+function firstFree(): int =>
+    frameTop == 0 ? scratch : (currentFrame + fnRegisters[(frames[frameTop - 2] >> 28) & 0xFFFFFFF])
+    .max(scratch)
+
+function collect()
+{
+    memory.regTop = firstFree()
+    memory.collect()
+}
+
+// Starts a call of function object `callee` whose registers start at `base`; returns where its code
+// starts and sets `enteredContext`.
+function enter(callee: int, base: int, count: int, back: int, frame: int, flags: int): int
+{
+    var index := heap[callee &+ 3]
+    if (fnStart[index] < 0)
+    {
+        compiler.compile(index)
+    }
+    var first := base &+ 1
+    var end := first &+ fnRegisters[index]
+    if ((end &+ 200 > regs.length || frameTop &+ 8 > frames.length) && !makeRoom(end))
+    {
+        return 0
+    }
+    if (end > memory.regHigh)
+    {
+        memory.regHigh = end
+    }
+    var parameters := fnParameters[index]
+    var special := fnSpecial[index]
+    mut var arguments := 0
+    mut var rest := 0
+    if ((special & 2) != 0)
+    {
+        if (fnArguments[index] > 0)
+        {
+            if (argumentsShape == 0)
+            {
+                // The shape every one has, with its two properties in the first two slots.
+                var model := memory.newObject(kindArguments, memory.objectShape)
+                memory.addProperty(model, parser.atomLength, 0, memory.hiddenFlag)
+                memory.addProperty(model, parser.atomCallee, 0, memory.hiddenFlag)
+                argumentsShape = heap[model] & handleMask
+            }
+            arguments = memory.newObject(kindArguments, argumentsShape)
+            heap[arguments &+ 3] = count
+            heap[arguments &+ 4] = objectTag | callee
+            if (count > 0)
+            {
+                memory.reserveElements(arguments, count)
+                var block := heap[arguments &+ 1]
+                for (i in 0..<count)
+                {
+                    heap[block &+ 2 &+ i] = regs[first &+ 1 &+ i]
+                }
+                heap[block &+ 1] = count
+            }
+        }
+        if (fnRest[index] > 0)
+        {
+            rest = memory.newArray()
+            for (i in parameters..<count)
+            {
+                memory.putElement(rest, i - parameters, regs[first + 1 + i])
+            }
+        }
+    }
+    for (i in count.min(parameters) &+ 1..<fnClear[index])
+    {
+        regs[first &+ i] = undefinedValue
+    }
+    if (special != 0)
+    {
+        if (arguments != 0)
+        {
+            regs[first + fnArguments[index]] = objectTag | arguments
+        }
+        if (rest != 0)
+        {
+            regs[first + fnRest[index]] = objectTag | rest
+        }
+        if (fnSelf[index] > 0)
+        {
+            regs[first + fnSelf[index]] = objectTag | callee
+        }
+        if ((special & 1) != 0 && (regs[first] == undefinedValue || regs[first] == nullValue))
+        {
+            regs[first] = runtime.globalObject
+        }
+    }
+    mut var context := heap[callee &+ 4]
+    if (fnContext[index] > 0)
+    {
+        context = objectTag | memory.newContext(context, fnContext[index])
+    }
+    regs[base] = context
+    enteredContext = context & handleMask
+    frames[frameTop] = back | index << 28 | flags << 56
+    frames[frameTop &+ 1] = frame
+    frameTop = frameTop &+ 2
+    currentFrame = first
+    return fnStart[index]
+}
+
+// Makes room for a call whose registers end at `end`, or reports that calls are too deep.
+function makeRoom(end: int): bool
+{
+    if (frameTop < 200_000 && memory.growRegisters(end))
+    {
+        if (frameTop + 8 > frames.length)
+        {
+            frames += frames
+        }
+        return true
+    }
+    throwError(rangeError, "Maximum call stack size exceeded")
+    return false
+}
+
+/// Calls a function from native code.
+export function invoke(callee: int, thisValue: int, items: int[]): int
+{
+    if (!runtime.isCallable(callee))
+    {
+        return throwError(typeError, "{describe(callee)} is not a function")
+    }
+    var saved := scratch
+    var base := firstFree()
+    if (base + items.length + 300 > regs.length && !makeRoom(base + items.length + 300))
+    {
+        return undefinedValue
+    }
+    regs[base] = callee
+    regs[base + 1] = thisValue
+    for (item, i in items)
+    {
+        regs[base + 2 + i] = item
+    }
+    scratch = base + 2 + items.length
+    if (scratch > memory.regHigh)
+    {
+        memory.regHigh = scratch
+    }
+    var result := invokeAt(base, items.length, false)
+    scratch = saved
+    return result
+}
+
+/// Calls the function in register `base`, with `this` and its arguments after it.
+export function invokeAt(base: int, count: int, isNew: bool): int
+{
+    var cell := regs[base] & handleMask
+    if (memory.kindOf(cell) == kindFunction)
+    {
+        var savedFrame := currentFrame
+        var place := enter(
+            cell,
+            base,
+            count,
+            0,
+            currentFrame,
+            isNew ? entryFlag | constructFlag : entryFlag,
+        )
+        if (failed)
+        {
+            return undefinedValue
+        }
+        var result := run(place, base + 1, enteredContext)
+        currentFrame = savedFrame
+        return result
+    }
+    return callNative(cell, base, count, isNew)
+}
+
+function callNative(cell: int, base: int, count: int, isNew: bool): int
+{
+    if (memory.collectDue)
+    {
+        var saved := scratch
+        scratch = scratch.max(base + 2 + count)
+        collect()
+        scratch = saved
+    }
+    if (memory.kindOf(cell) == kindBound)
+    {
+        var saved := memory.held.length
+        mut var items: int[] = []
+        for (i in 0..<memory.elementCount(cell))
+        {
+            items.push(heap[heap[cell + 1] + 2 + i])
+        }
+        for (i in 0..<count)
+        {
+            items.push(regs[base + 2 + i])
+        }
+        memory.held += items
+        var result := isNew ? construct(
+            heap[cell + 3],
+            items,
+        ) : invoke(heap[cell + 3], heap[cell + 4], items)
+        while (memory.held.length > saved)
+        {
+            memory.held.pop()
+        }
+        return result
+    }
+    return builtins.call(heap[cell &+ 3], base, count, isNew)
+}
+
+/// `new callee(...items)`.
+export function construct(callee: int, items: int[]): int
+{
+    if (!runtime.isCallable(callee))
+    {
+        return throwError(typeError, "{describe(callee)} is not a constructor")
+    }
+    var saved := scratch
+    var base := firstFree()
+    regs[base] = callee
+    regs[base + 1] = undefinedValue
+    if (memory.kindOf(callee & handleMask) == kindFunction)
+    {
+        regs[base + 1] = newThis(callee & handleMask)
+    }
+    for (item, i in items)
+    {
+        regs[base + 2 + i] = item
+    }
+    scratch = base + 2 + items.length
+    if (scratch > memory.regHigh)
+    {
+        memory.regHigh = scratch
+    }
+    var result := invokeAt(base, items.length, true)
+    scratch = saved
+    return result
+}
+
+// The object a constructor starts with.
+function newThis(callee: int): int
+{
+    mut var shape := heap[callee &+ 6]
+    if (shape == 0)
+    {
+        var index := heap[callee + 3]
+        if (fnStart[index] < 0)
+        {
+            compiler.compile(index)
+        }
+        var proto := runtime.getMember(objectTag | callee, parser.atomPrototype)
+        while (fnSlots.length <= index)
+        {
+            fnSlots.push(0)
+        }
+        // Cells come in sizes that leave room for 3, 5, 7, 9, 13, ... slots.
+        var wanted := fnSlots[index].max(compiler.fnFields[index] + 2)
+        shape = memory.rootShape(
+            isObject(proto) ? proto : runtime.objectProto,
+            0,
+            memory.roomFor(wanted + 3) - 3,
+        )
+        heap[callee + 6] = shape
+    }
+    return objectTag | memory.newObject(kindPlain, shape)
+}
+
+// Remembers when a constructor's objects need more room than they were given.
+function learnSlots(callee: int, made: int)
+{
+    var shape := heap[made & handleMask] & handleMask
+    var count := memory.shapeCount[shape]
+    if (count > memory.shapeInline[shape] && count < 100)
+    {
+        var index := heap[callee + 3]
+        while (fnSlots.length <= index)
+        {
+            fnSlots.push(0)
+        }
+        if (count > fnSlots[index])
+        {
+            fnSlots[index] = count
+            heap[callee + 6] = 0
+        }
+    }
+}
+
+export function describe(value: int): string
+{
+    if (isObject(value))
+    {
+        return "object"
+    }
+    return memory.toText(runtime.toStringValue(value))
+}
+
+// `<`, `<=`, `>` or `>=` between any value and a small constant.
+function compareSmall(kind: int, left: int, right: int): bool
+{
+    var number := runtime.toNumber(left)
+    var limit := right as float
+    return switch (kind)
+    {
+        0 => number < limit
+        1 => number <= limit
+        2 => number > limit
+        _ => number >= limit
+    }
+}
+
+function elementsOf(array: int): int[]
+{
+    var cell := array & handleMask
+    mut var items: int[] = []
+    for (i in 0..<memory.elementCount(cell))
+    {
+        items.push(heap[heap[cell + 1] + 2 + i])
+    }
+    return items
+}
+
+/// Runs from `place` until the call that `invokeAt` started returns.
+function run(place: int, firstRegister: int, firstContext: int): int
+{
+    mut var pc := place
+    mut var fp := firstRegister
+    mut var context := firstContext
+    while (true)
+    {
+        var ins := code[pc]
+        pc = pc &+ 1
+        var a := fp &+ ((ins >> 8) & 0x1FFF)
+        var b := fp &+ ((ins >> 21) & 0x1FFF)
+        switch (ins & 0xFF)
+        {
+            // An error: find the handler for where it happened, going back through the calls.
+            0 =>
+            {
+                mut var handler := -1
+                while (handler < 0)
+                {
+                    var index := (frames[frameTop - 2] >> 28) & 0xFFFFFFF
+                    if ((fnSpecial[index] & 4) != 0)
+                    {
+                        mut var h := fnHandlers[index]
+                        while (h < handlerFunction.length && handlerFunction[h] == index)
+                        {
+                            if (faultAt > handlerFrom[h] && faultAt <= handlerTo[h])
+                            {
+                                handler = handlerCode[h]
+                                break
+                            }
+                            h += 1
+                        }
+                    }
+                    if (handler >= 0)
+                    {
+                        break
+                    }
+                    frameTop -= 2
+                    fp = frames[frameTop + 1]
+                    currentFrame = fp
+                    if (((frames[frameTop] >> 56) & entryFlag) != 0)
+                    {
+                        return undefinedValue
+                    }
+                    faultAt = frames[frameTop] & 0xFFFFFFF
+                    context = regs[fp - 1] & handleMask
+                }
+                failed = false
+                pc = handler
+            }
+            // Loading and moving
+            1 =>
+            {
+                regs[a] = code[pc]
+                pc = pc &+ 1
+            }
+            2 => regs[a] = ins >> 34
+            3 => regs[a] = regs[b]
+            // Arithmetic on registers
+            5 =>
+            {
+                var left := regs[b]
+                var right := regs[fp &+ (ins >> 34)]
+                if (isInt(left) && isInt(right))
+                {
+                    var sum := left &+ right
+                    regs[a] = isInt(sum) ? sum : boxed(sum as float)
+                }
+                else if (isNumber(left) && isNumber(right))
+                {
+                    regs[a] = boxed(toFloat(left) + toFloat(right))
+                }
+                else if (isString(left) && isString(right))
+                {
+                    regs[a] = memory.concat(left, right)
+                }
+                else
+                {
+                    regs[a] = runtime.arithmetic(1, left, right)
+                    if (failed)
+                    {
+                        faultAt = pc
+                        pc = 0
+                    }
+                }
+            }
+            6 =>
+            {
+                var left := regs[b]
+                var right := regs[fp &+ (ins >> 34)]
+                if (isInt(left) && isInt(right))
+                {
+                    var difference := left &- right
+                    regs[a] = isInt(difference) ? difference : boxed(difference as float)
+                }
+                else if (isNumber(left) && isNumber(right))
+                {
+                    regs[a] = boxed(toFloat(left) - toFloat(right))
+                }
+                else
+                {
+                    regs[a] = runtime.arithmetic(2, left, right)
+                    if (failed)
+                    {
+                        faultAt = pc
+                        pc = 0
+                    }
+                }
+            }
+            7 =>
+            {
+                var left := regs[b]
+                var right := regs[fp &+ (ins >> 34)]
+                if (isInt(left) && isInt(right))
+                {
+                    var product := left &* right
+                    regs[a] = isInt(product) &&
+                        product != 0 ? product : boxed(left as float * right as float)
+                    if (product == 0 && left >= 0 && right >= 0)
+                    {
+                        regs[a] = 0
+                    }
+                }
+                else if (isNumber(left) && isNumber(right))
+                {
+                    regs[a] = boxed(toFloat(left) * toFloat(right))
+                }
+                else
+                {
+                    regs[a] = runtime.arithmetic(3, left, right)
+                    if (failed)
+                    {
+                        faultAt = pc
+                        pc = 0
+                    }
+                }
+            }
+            8 =>
+            {
+                var left := regs[b]
+                var right := regs[fp &+ (ins >> 34)]
+                if (isNumber(left) && isNumber(right))
+                {
+                    regs[a] = fromFloat(toFloat(left) / toFloat(right))
+                }
+                else
+                {
+                    regs[a] = runtime.arithmetic(4, left, right)
+                    if (failed)
+                    {
+                        faultAt = pc
+                        pc = 0
+                    }
+                }
+            }
+            9 =>
+            {
+                var left := regs[b]
+                var right := regs[fp &+ (ins >> 34)]
+                if (isInt(left) && isInt(right) && left >= 0 && right > 0)
+                {
+                    regs[a] = left % right
+                }
+                else
+                {
+                    regs[a] = runtime.arithmetic(5, left, right)
+                    if (failed)
+                    {
+                        faultAt = pc
+                        pc = 0
+                    }
+                }
+            }
+            10 =>
+            {
+                var left := regs[b]
+                var right := regs[fp &+ (ins >> 34)]
+                if (isInt(left) && isInt(right))
+                {
+                    regs[a] = left & right
+                }
+                else
+                {
+                    regs[a] = runtime.arithmetic(6, left, right)
+                    if (failed)
+                    {
+                        faultAt = pc
+                        pc = 0
+                    }
+                }
+            }
+            11 =>
+            {
+                var left := regs[b]
+                var right := regs[fp &+ (ins >> 34)]
+                if (isInt(left) && isInt(right))
+                {
+                    regs[a] = left | right
+                }
+                else
+                {
+                    regs[a] = runtime.arithmetic(7, left, right)
+                    if (failed)
+                    {
+                        faultAt = pc
+                        pc = 0
+                    }
+                }
+            }
+            12 =>
+            {
+                var left := regs[b]
+                var right := regs[fp &+ (ins >> 34)]
+                if (isInt(left) && isInt(right))
+                {
+                    regs[a] = left ^ right
+                }
+                else
+                {
+                    regs[a] = runtime.arithmetic(8, left, right)
+                    if (failed)
+                    {
+                        faultAt = pc
+                        pc = 0
+                    }
+                }
+            }
+            13 =>
+            {
+                var left := regs[b]
+                var right := regs[fp &+ (ins >> 34)]
+                if (isInt(left) && isInt(right))
+                {
+                    regs[a] = ((left << (right & 31)) << 32) >> 32
+                }
+                else
+                {
+                    regs[a] = runtime.arithmetic(9, left, right)
+                    if (failed)
+                    {
+                        faultAt = pc
+                        pc = 0
+                    }
+                }
+            }
+            14 =>
+            {
+                var left := regs[b]
+                var right := regs[fp &+ (ins >> 34)]
+                if (isInt(left) && isInt(right))
+                {
+                    regs[a] = left >> (right & 31)
+                }
+                else
+                {
+                    regs[a] = runtime.arithmetic(10, left, right)
+                    if (failed)
+                    {
+                        faultAt = pc
+                        pc = 0
+                    }
+                }
+            }
+            15 =>
+            {
+                var left := regs[b]
+                var right := regs[fp &+ (ins >> 34)]
+                if (isInt(left) && isInt(right) && left >= 0)
+                {
+                    regs[a] = left >> (right & 31)
+                }
+                else
+                {
+                    regs[a] = runtime.arithmetic(11, left, right)
+                    if (failed)
+                    {
+                        faultAt = pc
+                        pc = 0
+                    }
+                }
+            }
+            // Arithmetic with a small constant
+            16 =>
+            {
+                var left := regs[b]
+                if (isInt(left))
+                {
+                    var sum := left &+ (ins >> 34)
+                    regs[a] = isInt(sum) ? sum : boxed(sum as float)
+                }
+                else if (isNumber(left))
+                {
+                    regs[a] = boxed(toFloat(left) + (ins >> 34) as float)
+                }
+                else
+                {
+                    regs[a] = runtime.arithmetic(1, left, ins >> 34)
+                    if (failed)
+                    {
+                        faultAt = pc
+                        pc = 0
+                    }
+                }
+            }
+            17 =>
+            {
+                var left := regs[b]
+                if (isInt(left))
+                {
+                    var difference := left &- (ins >> 34)
+                    regs[a] = isInt(difference) ? difference : boxed(difference as float)
+                }
+                else if (isNumber(left))
+                {
+                    regs[a] = boxed(toFloat(left) - (ins >> 34) as float)
+                }
+                else
+                {
+                    regs[a] = runtime.arithmetic(2, left, ins >> 34)
+                    if (failed)
+                    {
+                        faultAt = pc
+                        pc = 0
+                    }
+                }
+            }
+            18 =>
+            {
+                var left := regs[b]
+                var product := left &* (ins >> 34)
+                if (isInt(left) && isInt(product) && product != 0)
+                {
+                    regs[a] = product
+                }
+                else if (isNumber(left))
+                {
+                    regs[a] = fromFloat(toFloat(left) * (ins >> 34) as float)
+                }
+                else
+                {
+                    regs[a] = runtime.arithmetic(3, left, ins >> 34)
+                    if (failed)
+                    {
+                        faultAt = pc
+                        pc = 0
+                    }
+                }
+            }
+            19 =>
+            {
+                var left := regs[b]
+                if (isNumber(left))
+                {
+                    regs[a] = fromFloat(toFloat(left) / (ins >> 34) as float)
+                }
+                else
+                {
+                    regs[a] = runtime.arithmetic(4, left, ins >> 34)
+                    if (failed)
+                    {
+                        faultAt = pc
+                        pc = 0
+                    }
+                }
+            }
+            20 =>
+            {
+                var left := regs[b]
+                var right := ins >> 34
+                if (isInt(left) && left >= 0 && right > 0)
+                {
+                    regs[a] = left % right
+                }
+                else
+                {
+                    regs[a] = runtime.arithmetic(5, left, right)
+                    if (failed)
+                    {
+                        faultAt = pc
+                        pc = 0
+                    }
+                }
+            }
+            21 =>
+            {
+                var left := regs[b]
+                if (isInt(left))
+                {
+                    regs[a] = left & (ins >> 34)
+                }
+                else
+                {
+                    regs[a] = runtime.arithmetic(6, left, ins >> 34)
+                    if (failed)
+                    {
+                        faultAt = pc
+                        pc = 0
+                    }
+                }
+            }
+            22 =>
+            {
+                var left := regs[b]
+                if (isInt(left))
+                {
+                    regs[a] = left | (ins >> 34)
+                }
+                else
+                {
+                    regs[a] = runtime.arithmetic(7, left, ins >> 34)
+                    if (failed)
+                    {
+                        faultAt = pc
+                        pc = 0
+                    }
+                }
+            }
+            23 =>
+            {
+                var left := regs[b]
+                if (isInt(left))
+                {
+                    regs[a] = left ^ (ins >> 34)
+                }
+                else
+                {
+                    regs[a] = runtime.arithmetic(8, left, ins >> 34)
+                    if (failed)
+                    {
+                        faultAt = pc
+                        pc = 0
+                    }
+                }
+            }
+            24 =>
+            {
+                var left := regs[b]
+                if (isInt(left))
+                {
+                    regs[a] = ((left << ((ins >> 34) & 31)) << 32) >> 32
+                }
+                else
+                {
+                    regs[a] = runtime.arithmetic(9, left, ins >> 34)
+                    if (failed)
+                    {
+                        faultAt = pc
+                        pc = 0
+                    }
+                }
+            }
+            25 =>
+            {
+                var left := regs[b]
+                if (isInt(left))
+                {
+                    regs[a] = left >> ((ins >> 34) & 31)
+                }
+                else
+                {
+                    regs[a] = runtime.arithmetic(10, left, ins >> 34)
+                    if (failed)
+                    {
+                        faultAt = pc
+                        pc = 0
+                    }
+                }
+            }
+            26 =>
+            {
+                var left := regs[b]
+                if (isInt(left) && left >= 0)
+                {
+                    regs[a] = left >> ((ins >> 34) & 31)
+                }
+                else
+                {
+                    regs[a] = runtime.arithmetic(11, left, ins >> 34)
+                    if (failed)
+                    {
+                        faultAt = pc
+                        pc = 0
+                    }
+                }
+            }
+            // Comparisons
+            27 =>
+            {
+                regs[a] = truth(runtime.looseEquals(regs[b], regs[fp &+ (ins >> 34)]))
+                if (failed)
+                {
+                    faultAt = pc
+                    pc = 0
+                }
+            }
+            28 =>
+            {
+                regs[a] = truth(!runtime.looseEquals(regs[b], regs[fp &+ (ins >> 34)]))
+                if (failed)
+                {
+                    faultAt = pc
+                    pc = 0
+                }
+            }
+            29 =>
+            {
+                regs[a] = truth(runtime.strictEquals(regs[b], regs[fp &+ (ins >> 34)]))
+            }
+            30 =>
+            {
+                regs[a] = truth(!runtime.strictEquals(regs[b], regs[fp &+ (ins >> 34)]))
+            }
+            31 =>
+            {
+                regs[a] = truth(runtime.lessThan(regs[b], regs[fp &+ (ins >> 34)]) == 1)
+                if (failed)
+                {
+                    faultAt = pc
+                    pc = 0
+                }
+            }
+            32 =>
+            {
+                regs[a] = truth(runtime.atMost(regs[b], regs[fp &+ (ins >> 34)]))
+                if (failed)
+                {
+                    faultAt = pc
+                    pc = 0
+                }
+            }
+            33 =>
+            {
+                regs[a] = truth(runtime.instanceOf(regs[b], regs[fp &+ (ins >> 34)]))
+                if (failed)
+                {
+                    faultAt = pc
+                    pc = 0
+                }
+            }
+            34 =>
+            {
+                var object := regs[fp &+ (ins >> 34)]
+                if (!isObject(object))
+                {
+                    throwError(
+                        typeError,
+                        "Cannot use 'in' operator to search in {describe(object)}",
+                    )
+                }
+                else
+                {
+                    var key := runtime.toKey(regs[b])
+                    if (!failed)
+                    {
+                        regs[a] = truth(runtime.hasKeyed(object, key))
+                    }
+                }
+                if (failed)
+                {
+                    faultAt = pc
+                    pc = 0
+                }
+            }
+            // Jumps
+            35 => pc = ins >> 34
+            36 =>
+            {
+                var value := regs[a]
+                if (value == trueValue || value != falseValue && runtime.toBoolean(value))
+                {
+                    pc = ins >> 34
+                }
+            }
+            37 =>
+            {
+                var value := regs[a]
+                if (value == falseValue || value != trueValue && !runtime.toBoolean(value))
+                {
+                    pc = ins >> 34
+                }
+            }
+            38 =>
+            {
+                var left := regs[a]
+                var right := regs[b]
+                if (isInt(left) && isInt(right))
+                {
+                    if (left < right)
+                    {
+                        pc = ins >> 34
+                    }
+                }
+                else if (isNumber(left) && isNumber(right))
+                {
+                    if (toFloat(left) < toFloat(right))
+                    {
+                        pc = ins >> 34
+                    }
+                }
+                else
+                {
+                    var less := runtime.lessThan(left, right) == 1
+                    if (failed)
+                    {
+                        faultAt = pc
+                        pc = 0
+                    }
+                    else if (less)
+                    {
+                        pc = ins >> 34
+                    }
+                }
+            }
+            39 =>
+            {
+                var left := regs[a]
+                var right := regs[b]
+                if (isInt(left) && isInt(right))
+                {
+                    if (left <= right)
+                    {
+                        pc = ins >> 34
+                    }
+                }
+                else if (isNumber(left) && isNumber(right))
+                {
+                    if (toFloat(left) <= toFloat(right))
+                    {
+                        pc = ins >> 34
+                    }
+                }
+                else
+                {
+                    var most := runtime.atMost(left, right)
+                    if (failed)
+                    {
+                        faultAt = pc
+                        pc = 0
+                    }
+                    else if (most)
+                    {
+                        pc = ins >> 34
+                    }
+                }
+            }
+            40 =>
+            {
+                var left := regs[a]
+                var right := regs[b]
+                if (isInt(left) && isInt(right))
+                {
+                    if (left >= right)
+                    {
+                        pc = ins >> 34
+                    }
+                }
+                else if (isNumber(left) && isNumber(right))
+                {
+                    if (!(toFloat(left) < toFloat(right)))
+                    {
+                        pc = ins >> 34
+                    }
+                }
+                else
+                {
+                    var less := runtime.lessThan(left, right) == 1
+                    if (failed)
+                    {
+                        faultAt = pc
+                        pc = 0
+                    }
+                    else if (!less)
+                    {
+                        pc = ins >> 34
+                    }
+                }
+            }
+            41 =>
+            {
+                var left := regs[a]
+                var right := regs[b]
+                if (isInt(left) && isInt(right))
+                {
+                    if (left > right)
+                    {
+                        pc = ins >> 34
+                    }
+                }
+                else if (isNumber(left) && isNumber(right))
+                {
+                    if (!(toFloat(left) <= toFloat(right)))
+                    {
+                        pc = ins >> 34
+                    }
+                }
+                else
+                {
+                    var most := runtime.atMost(left, right)
+                    if (failed)
+                    {
+                        faultAt = pc
+                        pc = 0
+                    }
+                    else if (!most)
+                    {
+                        pc = ins >> 34
+                    }
+                }
+            }
+            // `<`, `<=`, `>` and `>=` a small constant, then whether they don't hold
+            42 =>
+            {
+                var left := regs[a]
+                if (isInt(left))
+                {
+                    if (left < (ins << 30) >> 51)
+                    {
+                        pc = ins >> 34
+                    }
+                }
+                else
+                {
+                    var holds := compareSmall(0, left, (ins << 30) >> 51)
+                    if (failed)
+                    {
+                        faultAt = pc
+                        pc = 0
+                    }
+                    else if (holds)
+                    {
+                        pc = ins >> 34
+                    }
+                }
+            }
+            43 =>
+            {
+                var left := regs[a]
+                if (isInt(left))
+                {
+                    if (left <= (ins << 30) >> 51)
+                    {
+                        pc = ins >> 34
+                    }
+                }
+                else
+                {
+                    var holds := compareSmall(1, left, (ins << 30) >> 51)
+                    if (failed)
+                    {
+                        faultAt = pc
+                        pc = 0
+                    }
+                    else if (holds)
+                    {
+                        pc = ins >> 34
+                    }
+                }
+            }
+            44 =>
+            {
+                var left := regs[a]
+                if (isInt(left))
+                {
+                    if (left > (ins << 30) >> 51)
+                    {
+                        pc = ins >> 34
+                    }
+                }
+                else
+                {
+                    var holds := compareSmall(2, left, (ins << 30) >> 51)
+                    if (failed)
+                    {
+                        faultAt = pc
+                        pc = 0
+                    }
+                    else if (holds)
+                    {
+                        pc = ins >> 34
+                    }
+                }
+            }
+            45 =>
+            {
+                var left := regs[a]
+                if (isInt(left))
+                {
+                    if (left >= (ins << 30) >> 51)
+                    {
+                        pc = ins >> 34
+                    }
+                }
+                else
+                {
+                    var holds := compareSmall(3, left, (ins << 30) >> 51)
+                    if (failed)
+                    {
+                        faultAt = pc
+                        pc = 0
+                    }
+                    else if (holds)
+                    {
+                        pc = ins >> 34
+                    }
+                }
+            }
+            46 =>
+            {
+                var left := regs[a]
+                if (isInt(left))
+                {
+                    if (left >= (ins << 30) >> 51)
+                    {
+                        pc = ins >> 34
+                    }
+                }
+                else
+                {
+                    var holds := compareSmall(0, left, (ins << 30) >> 51)
+                    if (failed)
+                    {
+                        faultAt = pc
+                        pc = 0
+                    }
+                    else if (!holds)
+                    {
+                        pc = ins >> 34
+                    }
+                }
+            }
+            47 =>
+            {
+                var left := regs[a]
+                if (isInt(left))
+                {
+                    if (left > (ins << 30) >> 51)
+                    {
+                        pc = ins >> 34
+                    }
+                }
+                else
+                {
+                    var holds := compareSmall(1, left, (ins << 30) >> 51)
+                    if (failed)
+                    {
+                        faultAt = pc
+                        pc = 0
+                    }
+                    else if (!holds)
+                    {
+                        pc = ins >> 34
+                    }
+                }
+            }
+            48 =>
+            {
+                var left := regs[a]
+                if (isInt(left))
+                {
+                    if (left <= (ins << 30) >> 51)
+                    {
+                        pc = ins >> 34
+                    }
+                }
+                else
+                {
+                    var holds := compareSmall(2, left, (ins << 30) >> 51)
+                    if (failed)
+                    {
+                        faultAt = pc
+                        pc = 0
+                    }
+                    else if (!holds)
+                    {
+                        pc = ins >> 34
+                    }
+                }
+            }
+            49 =>
+            {
+                var left := regs[a]
+                if (isInt(left))
+                {
+                    if (left < (ins << 30) >> 51)
+                    {
+                        pc = ins >> 34
+                    }
+                }
+                else
+                {
+                    var holds := compareSmall(3, left, (ins << 30) >> 51)
+                    if (failed)
+                    {
+                        faultAt = pc
+                        pc = 0
+                    }
+                    else if (!holds)
+                    {
+                        pc = ins >> 34
+                    }
+                }
+            }
+            50 =>
+            {
+                var left := regs[a]
+                var right := regs[b]
+                if (isInt(left) && isInt(right))
+                {
+                    if (left == right)
+                    {
+                        pc = ins >> 34
+                    }
+                }
+                else
+                {
+                    var same := runtime.looseEquals(left, right)
+                    if (failed)
+                    {
+                        faultAt = pc
+                        pc = 0
+                    }
+                    else if (same)
+                    {
+                        pc = ins >> 34
+                    }
+                }
+            }
+            51 =>
+            {
+                var left := regs[a]
+                var right := regs[b]
+                if (isInt(left) && isInt(right))
+                {
+                    if (left != right)
+                    {
+                        pc = ins >> 34
+                    }
+                }
+                else
+                {
+                    var same := runtime.looseEquals(left, right)
+                    if (failed)
+                    {
+                        faultAt = pc
+                        pc = 0
+                    }
+                    else if (!same)
+                    {
+                        pc = ins >> 34
+                    }
+                }
+            }
+            52 =>
+            {
+                var left := regs[a]
+                var right := regs[b]
+                if (isInt(left) && isInt(right))
+                {
+                    if (left == right)
+                    {
+                        pc = ins >> 34
+                    }
+                }
+                else if (runtime.strictEquals(left, right))
+                {
+                    pc = ins >> 34
+                }
+            }
+            53 =>
+            {
+                var left := regs[a]
+                var right := regs[b]
+                if (isInt(left) && isInt(right))
+                {
+                    if (left != right)
+                    {
+                        pc = ins >> 34
+                    }
+                }
+                else if (!runtime.strictEquals(left, right))
+                {
+                    pc = ins >> 34
+                }
+            }
+            54 =>
+            {
+                var value := regs[a]
+                if (value == nullValue || value == undefinedValue)
+                {
+                    pc = ins >> 34
+                }
+            }
+            55 =>
+            {
+                var value := regs[a]
+                if (value != nullValue && value != undefinedValue)
+                {
+                    pc = ins >> 34
+                }
+            }
+            56 =>
+            {
+                var left := regs[a]
+                var right := (ins << 30) >> 51
+                if (isInt(left))
+                {
+                    if (left == right)
+                    {
+                        pc = ins >> 34
+                    }
+                }
+                else
+                {
+                    var same := runtime.looseEquals(left, right)
+                    if (failed)
+                    {
+                        faultAt = pc
+                        pc = 0
+                    }
+                    else if (same)
+                    {
+                        pc = ins >> 34
+                    }
+                }
+            }
+            57 =>
+            {
+                var left := regs[a]
+                var right := (ins << 30) >> 51
+                if (isInt(left))
+                {
+                    if (left != right)
+                    {
+                        pc = ins >> 34
+                    }
+                }
+                else
+                {
+                    var same := runtime.looseEquals(left, right)
+                    if (failed)
+                    {
+                        faultAt = pc
+                        pc = 0
+                    }
+                    else if (!same)
+                    {
+                        pc = ins >> 34
+                    }
+                }
+            }
+            58 =>
+            {
+                var left := regs[a]
+                var right := (ins << 30) >> 51
+                if (left == right || !isInt(left) && runtime.strictEquals(left, right))
+                {
+                    pc = ins >> 34
+                }
+            }
+            59 =>
+            {
+                var left := regs[a]
+                var right := (ins << 30) >> 51
+                if (left != right && (isInt(left) || !runtime.strictEquals(left, right)))
+                {
+                    pc = ins >> 34
+                }
+            }
+            // Unary operators
+            60 =>
+            {
+                var value := regs[b]
+                if (isInt(value) && value != 0)
+                {
+                    regs[a] = memory.fromInt(-value)
+                }
+                else
+                {
+                    regs[a] = fromFloat(-runtime.toNumber(value))
+                    if (failed)
+                    {
+                        faultAt = pc
+                        pc = 0
+                    }
+                }
+            }
+            61 =>
+            {
+                var value := regs[b]
+                if (isNumber(value))
+                {
+                    regs[a] = value
+                }
+                else
+                {
+                    regs[a] = fromFloat(runtime.toNumber(value))
+                    if (failed)
+                    {
+                        faultAt = pc
+                        pc = 0
+                    }
+                }
+            }
+            62 =>
+            {
+                regs[a] = truth(!runtime.toBoolean(regs[b]))
+            }
+            63 =>
+            {
+                regs[a] = ~runtime.toInt32(regs[b])
+                if (failed)
+                {
+                    faultAt = pc
+                    pc = 0
+                }
+            }
+            64 =>
+            {
+                regs[a] = runtime.typeOf(regs[b])
+            }
+            65 =>
+            {
+                var value := regs[a]
+                if (isInt(value) && value != 2147483647)
+                {
+                    regs[a] = value &+ 1
+                }
+                else
+                {
+                    regs[a] = fromFloat(runtime.toNumber(value) + 1.0)
+                    if (failed)
+                    {
+                        faultAt = pc
+                        pc = 0
+                    }
+                }
+            }
+            66 =>
+            {
+                var value := regs[a]
+                if (isInt(value) && value != -2147483648)
+                {
+                    regs[a] = value &- 1
+                }
+                else
+                {
+                    regs[a] = fromFloat(runtime.toNumber(value) - 1.0)
+                    if (failed)
+                    {
+                        faultAt = pc
+                        pc = 0
+                    }
+                }
+            }
+            // `x++` and `x--`: the value before goes into another register
+            67 =>
+            {
+                var value := regs[b]
+                if (isInt(value) && value != 2147483647)
+                {
+                    regs[a] = value
+                    regs[b] = value &+ 1
+                }
+                else
+                {
+                    var before := fromFloat(runtime.toNumber(value))
+                    regs[a] = before
+                    var after := fromFloat(toFloat(before) + 1.0)
+                    regs[b] = after
+                    if (failed)
+                    {
+                        faultAt = pc
+                        pc = 0
+                    }
+                }
+            }
+            68 =>
+            {
+                var value := regs[b]
+                if (isInt(value) && value != -2147483648)
+                {
+                    regs[a] = value
+                    regs[b] = value &- 1
+                }
+                else
+                {
+                    var before := fromFloat(runtime.toNumber(value))
+                    regs[a] = before
+                    var after := fromFloat(toFloat(before) - 1.0)
+                    regs[b] = after
+                    if (failed)
+                    {
+                        faultAt = pc
+                        pc = 0
+                    }
+                }
+            }
+            // Variables
+            70 =>
+            {
+                var value := memory.globalCells[ins >> 34]
+                if (value == holeValue)
+                {
+                    mut var name := "variable"
+                    for ((atom, cell) in memory.globalNames)
+                    {
+                        if (cell == ins >> 34)
+                        {
+                            name = memory.toText(memory.atomText[atom])
+                        }
+                    }
+                    throwError(referenceError, "{name} is not defined")
+                    faultAt = pc
+                    pc = 0
+                }
+                else
+                {
+                    regs[a] = value
+                }
+            }
+            71 => memory.globalCells[ins >> 34] = regs[a]
+            72 =>
+            {
+                mut var cell := context
+                mut var depth := (ins >> 21) & 0x1FFF
+                while (depth > 0)
+                {
+                    cell = heap[cell &+ 1] & handleMask
+                    depth = depth &- 1
+                }
+                regs[a] = heap[cell &+ 2 &+ (ins >> 34)]
+            }
+            73 =>
+            {
+                mut var cell := context
+                mut var depth := (ins >> 21) & 0x1FFF
+                while (depth > 0)
+                {
+                    cell = heap[cell &+ 1] & handleMask
+                    depth = depth &- 1
+                }
+                heap[cell &+ 2 &+ (ins >> 34)] = regs[a]
+            }
+            74 =>
+            {
+                regs[a] = runtime.typeOf(memory.globalCells[ins >> 34])
+            }
+            // Properties
+            80 =>
+            {
+                var object := regs[b]
+                mut var data := -1
+                if (isObject(object))
+                {
+                    var cell := object & handleMask
+                    var shape := heap[cell] & shapeMask
+                    if (code[pc] == shape)
+                    {
+                        data = code[pc &+ 1]
+                    }
+                    else if (code[pc &+ 2] == shape)
+                    {
+                        data = code[pc &+ 3]
+                    }
+                    if (data >= protoBit)
+                    {
+                        // On a prototype, unless one changed.
+                        data = code[pc &+ 4] == memory.protoEpoch ? data & handleMask : -1
+                    }
+                    else if (data >= 0)
+                    {
+                        data = cell &+ data
+                    }
+                }
+                if (data >= 0)
+                {
+                    regs[a] = heap[data]
+                    pc = pc &+ 5
+                }
+                else
+                {
+                    regs[a] = runtime.getAndRemember(object, ins >> 34, pc)
+                    pc = pc &+ 5
+                    if (failed)
+                    {
+                        faultAt = pc
+                        pc = 0
+                    }
+                }
+            }
+            81 =>
+            {
+                var object := regs[a]
+                if (isObject(object) && (heap[object & handleMask] & shapeMask) == code[pc])
+                {
+                    var cell := object & handleMask
+                    heap[cell &+ code[pc &+ 1]] = regs[b]
+                    var change := code[pc &+ 2]
+                    if (change != 0)
+                    {
+                        heap[cell] = heap[cell] &+ change
+                    }
+                    pc = pc &+ 3
+                }
+                else
+                {
+                    runtime.setAndRemember(object, ins >> 34, regs[b], pc)
+                    pc = pc &+ 3
+                    if (failed)
+                    {
+                        faultAt = pc
+                        pc = 0
+                    }
+                }
+            }
+            82 =>
+            {
+                var object := regs[b]
+                var key := regs[fp &+ (ins >> 34)]
+                mut var value := holeValue
+                if (isObject(object) && isInt(key) && key >= 0)
+                {
+                    var block := heap[(object & handleMask) &+ 1]
+                    if (key < heap[block &+ 1])
+                    {
+                        value = heap[block &+ 2 &+ key]
+                    }
+                }
+                if (value != holeValue)
+                {
+                    regs[a] = value
+                }
+                else
+                {
+                    regs[a] = runtime.getIndexed(object, key)
+                    if (failed)
+                    {
+                        faultAt = pc
+                        pc = 0
+                    }
+                }
+            }
+            83 =>
+            {
+                var object := regs[a]
+                var key := regs[b]
+                mut var stored := false
+                if (isObject(object) && isInt(key) && key >= 0)
+                {
+                    var block := heap[(object & handleMask) &+ 1]
+                    if (key < heap[block &+ 1])
+                    {
+                        heap[block &+ 2 &+ key] = regs[fp &+ (ins >> 34)]
+                        stored = true
+                    }
+                }
+                if (!stored)
+                {
+                    runtime.setIndexed(object, key, regs[fp &+ (ins >> 34)])
+                    if (failed)
+                    {
+                        faultAt = pc
+                        pc = 0
+                    }
+                }
+            }
+            84 =>
+            {
+                var object := regs[b]
+                if (isString(object))
+                {
+                    regs[a] = heap[(object & handleMask) &+ 1]
+                }
+                else if (isObject(object) && memory.kindOf(object & handleMask) == kindArray)
+                {
+                    regs[a] = memory.elementCount(object & handleMask)
+                }
+                else
+                {
+                    regs[a] = runtime.getMember(object, ins >> 34)
+                    if (failed)
+                    {
+                        faultAt = pc
+                        pc = 0
+                    }
+                }
+            }
+            85 =>
+            {
+                runtime.deleteKeyed(regs[b], ins >> 34)
+                regs[a] = trueValue
+            }
+            86 =>
+            {
+                var key := runtime.toKey(regs[fp &+ (ins >> 34)])
+                if (failed)
+                {
+                    faultAt = pc
+                    pc = 0
+                }
+                else
+                {
+                    runtime.deleteKeyed(regs[b], key)
+                    regs[a] = trueValue
+                }
+            }
+            87 =>
+            {
+                var object := regs[b]
+                var key := ins >> 34
+                mut var value := holeValue
+                if (isObject(object))
+                {
+                    var block := heap[(object & handleMask) &+ 1]
+                    if (key < heap[block &+ 1])
+                    {
+                        value = heap[block &+ 2 &+ key]
+                    }
+                }
+                if (value != holeValue)
+                {
+                    regs[a] = value
+                }
+                else
+                {
+                    regs[a] = runtime.getKeyed(object, -1 - key)
+                    if (failed)
+                    {
+                        faultAt = pc
+                        pc = 0
+                    }
+                }
+            }
+            // Making objects
+            90 =>
+            {
+                if (memory.collectDue)
+                {
+                    collect()
+                }
+                var count := ins >> 34
+                var shape := count <= 5 ? memory.objectShape : memory.rootShape(
+                    runtime.objectProto,
+                    0,
+                    memory.roomFor(count.min(60) + 3) - 3,
+                )
+                regs[a] = objectTag | memory.newObject(kindPlain, shape)
+            }
+            91 =>
+            {
+                if (memory.collectDue)
+                {
+                    collect()
+                }
+                var made := memory.newArray()
+                var count := ins >> 34
+                if (count > 0)
+                {
+                    memory.reserveElements(made, count)
+                    var block := heap[made &+ 1]
+                    for (i in 0..<count)
+                    {
+                        heap[block &+ 2 &+ i] = regs[b &+ i]
+                    }
+                    heap[block &+ 1] = count
+                }
+                regs[a] = objectTag | made
+            }
+            // An array of constants, which come after the instruction
+            94 =>
+            {
+                if (memory.collectDue)
+                {
+                    collect()
+                }
+                var count := ins >> 34
+                var made := memory.newArray()
+                memory.resizeElements(made, count)
+                var block := heap[made &+ 1] &+ 2
+                for (i in 0..<count)
+                {
+                    heap[block &+ i] = code[pc &+ i]
+                }
+                pc = pc &+ count
+                regs[a] = objectTag | made
+            }
+            92 =>
+            {
+                if (memory.collectDue)
+                {
+                    collect()
+                }
+                var made := memory.newObject(kindFunction, runtime.functionShape)
+                heap[made &+ 3] = ins >> 34
+                heap[made &+ 4] = context == 0 ? undefinedValue : objectTag | context
+                heap[made &+ 5] = holeValue
+                heap[made &+ 6] = 0
+                regs[a] = objectTag | made
+            }
+            93 =>
+            {
+                regs[a] = regexp.create(
+                    compiler.patterns[ins >> 34],
+                    compiler.patterns[(ins >> 34) + 1],
+                )
+                if (failed)
+                {
+                    faultAt = pc
+                    pc = 0
+                }
+            }
+            95 =>
+            {
+                var array := regs[a] & handleMask
+                memory.putElement(array, memory.elementCount(array), regs[b])
+            }
+            96 =>
+            {
+                var array := regs[a] & handleMask
+                var source := regs[b]
+                var count := runtime.toInteger(runtime.getMember(source, parser.atomLength))
+                for (i in 0..<count)
+                {
+                    memory.putElement(
+                        array,
+                        memory.elementCount(array),
+                        runtime.getKeyed(source, -1 - i),
+                    )
+                }
+                if (failed)
+                {
+                    faultAt = pc
+                    pc = 0
+                }
+            }
+            // Calls
+            100 =>
+            {
+                // Most calls are to a plain function with nothing to prepare, which its packed word says.
+                mut var quick := 0
+                var target := regs[b]
+                if (isObject(target))
+                {
+                    var cell := target & handleMask
+                    if ((heap[cell] >> 40) & 0xFF == kindFunction && !memory.collectDue)
+                    {
+                        quick = fnQuick[heap[cell &+ 3]]
+                        if (quick != 0)
+                        {
+                            var first := b &+ 1
+                            var end := first &+ ((quick >> 28) & 0xFFF)
+                            var receiver := regs[first]
+                            if (end &+ 200 > regs.length || frameTop &+ 8 > frames.length ||
+                                quick < 0 && (receiver == undefinedValue || receiver == nullValue))
+                            {
+                                quick = 0
+                            }
+                            else
+                            {
+                                if (end > memory.regHigh)
+                                {
+                                    memory.regHigh = end
+                                }
+                                var given := ins >> 34
+                                var parameters := (quick >> 52) & 0xFF
+                                mut var i := first &+ (given < parameters ? given : parameters) &+ 1
+                                var clear := first &+ ((quick >> 40) & 0xFFF)
+                                while (i < clear)
+                                {
+                                    regs[i] = undefinedValue
+                                    i = i &+ 1
+                                }
+                                context = heap[cell &+ 4]
+                                regs[b] = context
+                                context = context & handleMask
+                                frames[frameTop] = pc | heap[cell &+ 3] << 28
+                                frames[frameTop &+ 1] = fp
+                                frameTop = frameTop &+ 2
+                                fp = first
+                                currentFrame = first
+                                pc = quick & 0xFFFFFFF
+                            }
+                        }
+                    }
+                }
+                if (quick != 0)
+                {
+                    continue
+                }
+                mut var count := ins >> 34
+                mut var callee := regs[b]
+                // `call` and `apply` call their `this`, with the arguments moved into place.
+                while (isObject(callee) && memory.kindOf(callee & handleMask) == kindNative &&
+                    heap[(callee & handleMask) &+ 3] <= 2)
+                {
+                    var isApply := heap[(callee & handleMask) &+ 3] == 2
+                    callee = regs[b &+ 1]
+                    regs[b] = callee
+                    regs[b &+ 1] = count > 0 ? regs[b &+ 2] : undefinedValue
+                    if (isApply)
+                    {
+                        var items := count > 1 ? regs[b &+ 3] : undefinedValue
+                        count = 0
+                        if (isObject(items))
+                        {
+                            var cell := items & handleMask
+                            count = memory.elementCount(cell)
+                            if (b + count + 300 <= regs.length || makeRoom(b + count + 300))
+                            {
+                                for (i in 0..<count)
+                                {
+                                    var item := heap[heap[cell &+ 1] &+ 2 &+ i]
+                                    regs[b &+ 2 &+ i] = item == holeValue ? undefinedValue : item
+                                }
+                                if (b + 2 + count > memory.regHigh)
+                                {
+                                    memory.regHigh = b + 2 + count
+                                }
+                            }
+                        }
+                    }
+                    else if (count > 0)
+                    {
+                        count -= 1
+                        for (i in 0..<count)
+                        {
+                            regs[b &+ 2 &+ i] = regs[b &+ 3 &+ i]
+                        }
+                    }
+                }
+                if (!isObject(callee))
+                {
+                    throwError(typeError, "{describe(callee)} is not a function")
+                }
+                else
+                {
+                    var cell := callee & handleMask
+                    var kind := memory.kindOf(cell)
+                    if (kind == kindFunction)
+                    {
+                        if (memory.collectDue)
+                        {
+                            scratch = scratch.max(b + 2 + count)
+                            collect()
+                        }
+                        var first := enter(cell, b, count, pc, fp, 0)
+                        if (!failed)
+                        {
+                            pc = first
+                            fp = b &+ 1
+                            context = enteredContext
+                        }
+                    }
+                    else if (kind == kindNative || kind == kindBound)
+                    {
+                        regs[a] = callNative(cell, b, count, false)
+                    }
+                    else
+                    {
+                        throwError(typeError, "object is not a function")
+                    }
+                }
+                if (failed)
+                {
+                    faultAt = pc
+                    pc = 0
+                }
+            }
+            101 =>
+            {
+                var count := ins >> 34
+                var callee := regs[b]
+                if (!runtime.isCallable(callee))
+                {
+                    throwError(typeError, "{describe(callee)} is not a constructor")
+                }
+                else
+                {
+                    var cell := callee & handleMask
+                    if (memory.kindOf(cell) == kindFunction)
+                    {
+                        if (memory.collectDue)
+                        {
+                            collect()
+                        }
+                        var made := newThis(cell)
+                        regs[b &+ 1] = made
+                        var first := enter(cell, b, count, pc, fp, constructFlag)
+                        if (!failed)
+                        {
+                            pc = first
+                            fp = b &+ 1
+                            context = enteredContext
+                        }
+                    }
+                    else
+                    {
+                        regs[a] = callNative(cell, b, count, true)
+                    }
+                }
+                if (failed)
+                {
+                    faultAt = pc
+                    pc = 0
+                }
+            }
+            102 =>
+            {
+                mut var value := regs[a]
+                var madeAt := fp
+                frameTop = frameTop &- 2
+                var frame := frames[frameTop]
+                pc = frame & 0xFFFFFFF
+                fp = frames[frameTop &+ 1]
+                currentFrame = fp
+                if (frame >= 1 << 56)
+                {
+                    var flags := frame >> 56
+                    if ((flags & constructFlag) != 0 && !isObject(value))
+                    {
+                        value = regs[madeAt]
+                    }
+                    if ((flags & entryFlag) != 0)
+                    {
+                        return value
+                    }
+                    if (isObject(value))
+                    {
+                        learnFrom((frame >> 28) & 0xFFFFFFF, value)
+                    }
+                }
+                context = regs[fp &- 1] & handleMask
+                regs[fp &+ ((code[pc &- 1] >> 8) & 0x1FFF)] = value
+            }
+            103 =>
+            {
+                mut var value := undefinedValue
+                var madeAt := fp
+                frameTop = frameTop &- 2
+                var frame := frames[frameTop]
+                pc = frame & 0xFFFFFFF
+                fp = frames[frameTop &+ 1]
+                currentFrame = fp
+                if (frame >= 1 << 56)
+                {
+                    var flags := frame >> 56
+                    if ((flags & constructFlag) != 0 && !isObject(value))
+                    {
+                        value = regs[madeAt]
+                    }
+                    if ((flags & entryFlag) != 0)
+                    {
+                        return value
+                    }
+                    if (isObject(value))
+                    {
+                        learnFrom((frame >> 28) & 0xFFFFFFF, value)
+                    }
+                }
+                context = regs[fp &- 1] & handleMask
+                regs[fp &+ ((code[pc &- 1] >> 8) & 0x1FFF)] = value
+            }
+            // Calls whose arguments are an array: these are rare, so they go through native code.
+            104 =>
+            {
+                regs[a] = invoke(regs[b], regs[b &+ 1], elementsOf(regs[fp &+ (ins >> 34)]))
+                if (failed)
+                {
+                    faultAt = pc
+                    pc = 0
+                }
+            }
+            105 =>
+            {
+                regs[a] = construct(regs[b], elementsOf(regs[fp &+ (ins >> 34)]))
+                if (failed)
+                {
+                    faultAt = pc
+                    pc = 0
+                }
+            }
+            106 =>
+            {
+                exception = regs[a]
+                failed = true
+                faultAt = pc
+                pc = 0
+            }
+            // `for ... in`: the iterator's registers are the keys, how many were visited, and the object.
+            110 =>
+            {
+                regs[a] = runtime.enumerate(regs[a + 2])
+                regs[a + 1] = 0
+            }
+            111 =>
+            {
+                var keys := regs[b] & handleMask
+                mut var found := false
+                while (!found && regs[b + 1] < memory.elementCount(keys))
+                {
+                    var key := heap[heap[keys + 1] + 2 + regs[b + 1]]
+                    regs[b + 1] = regs[b + 1] + 1
+                    var object := regs[b + 2]
+                    if (!isObject(object) || runtime.hasKeyed(object, memory.keyOf(key)))
+                    {
+                        regs[a] = key
+                        found = true
+                    }
+                }
+                if (!found)
+                {
+                    pc = ins >> 34
+                }
+            }
+            112 => regs[a] = exception
+            // Jumps on `===` with a constant string, which comes after the instruction, and on `instanceof`
+            113 =>
+            {
+                var left := regs[a]
+                var right := code[pc]
+                pc = pc &+ 1
+                if (left == right || isString(left) && memory.sameText(left, right))
+                {
+                    pc = ins >> 34
+                }
+            }
+            114 =>
+            {
+                var left := regs[a]
+                var right := code[pc]
+                pc = pc &+ 1
+                if (!(left == right || isString(left) && memory.sameText(left, right)))
+                {
+                    pc = ins >> 34
+                }
+            }
+            115 =>
+            {
+                var holds := runtime.instanceOf(regs[a], regs[b])
+                if (failed)
+                {
+                    faultAt = pc
+                    pc = 0
+                }
+                else if (holds)
+                {
+                    pc = ins >> 34
+                }
+            }
+            116 =>
+            {
+                var holds := runtime.instanceOf(regs[a], regs[b])
+                if (failed)
+                {
+                    faultAt = pc
+                    pc = 0
+                }
+                else if (!holds)
+                {
+                    pc = ins >> 34
+                }
+            }
+            _ => panic("unknown instruction {ins & 0xFF}")
+        }
+    }
+    return undefinedValue
+}
+
+// The constructor function `index` made an object; the next ones may need more room.
+function learnFrom(index: int, made: int)
+{
+    var shape := heap[made & handleMask] & handleMask
+    var count := memory.shapeCount[shape]
+    if (count <= memory.shapeInline[shape] || count >= 100)
+    {
+        return
+    }
+    var maker := runtime.getMember(made, parser.atomConstructor)
+    if (isObject(maker) && memory.kindOf(maker & handleMask) == kindFunction &&
+        heap[(maker & handleMask) + 3] == index)
+    {
+        learnSlots(maker & handleMask, made)
+    }
+}
+
+/// Runs a script; returns what it returned.
+export function runScript(index: int): int
+{
+    compiler.addFunctions()
+    var made := memory.newObject(kindFunction, runtime.functionShape)
+    heap[made + 3] = index
+    heap[made + 4] = undefinedValue
+    heap[made + 5] = holeValue
+    heap[made + 6] = 0
+    return invoke(objectTag | made, runtime.globalObject, [])
+}

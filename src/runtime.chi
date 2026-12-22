@@ -1,0 +1,1117 @@
+/// What the interpreter does off its fast paths: conversions, comparisons, looking properties up
+/// and errors. A JavaScript exception isn't a Chimera error: `failed` says one was thrown and
+/// `exception` holds it, and callers that can fail check it.
+import { doubleOffset, objectTag, stringTag, miscTag, undefinedValue, nullValue, falseValue, trueValue, holeValue, handleMask, protoBit, shapeMask, kindPlain, kindArray, kindFunction, kindNative, kindBound, kindError, kindBoxed, kindDate, kindRegExp, kindArguments, kindGlobal, heap, isInt, isObject, isString, isNumber, truth, toFloat, fromFloat, boxed, kindOf, findSlot, readSlot, writeSlot, slotPlace, shapeProto } from memory
+import { code } from compiler
+import compiler
+import interpreter
+import memory
+import parser
+import regexp
+import std.math
+
+export mut var failed: bool = false
+export mut var exception: int = 0
+
+export mut var objectProto: int = 0
+export mut var functionProto: int = 0
+export mut var arrayProto: int = 0
+export mut var stringProto: int = 0
+export mut var numberProto: int = 0
+export mut var booleanProto: int = 0
+export mut var regexpProto: int = 0
+export mut var dateProto: int = 0
+
+/// The prototypes of `Error`, `TypeError`, `RangeError`, `ReferenceError`, `SyntaxError`,
+/// `EvalError` and `URIError`.
+export mut var errorProtos: int[] = []
+export mut var functionShape: int = 0
+export mut var nativeShape: int = 0
+export mut var globalObject: int = 0
+
+/// A heap word that holds `undefined`, for remembering that a property is missing.
+export var missingPlace: int = 16
+
+export var typeError: int = 1
+export var rangeError: int = 2
+export var referenceError: int = 3
+export var syntaxError: int = 4
+
+/// Throws a JavaScript error; returns `undefined` for the caller to return.
+export function throwError(kind: int, text: string): int
+{
+    var error := memory.newObject(kindError, memory.rootShape(errorProtos[kind], 0, 5))
+    memory.addProperty(error, parser.atomMessage, memory.fromText(text), memory.hiddenFlag)
+    exception = objectTag | error
+    failed = true
+    return undefinedValue
+}
+
+// Conversions
+
+export function toBoolean(value: int): bool
+{
+    if (isInt(value))
+    {
+        return value != 0
+    }
+    if (isObject(value))
+    {
+        return true
+    }
+    if (isString(value))
+    {
+        return memory.textLength(value) != 0
+    }
+    if (value >= miscTag && value < doubleOffset)
+    {
+        return value == trueValue
+    }
+    var number := toFloat(value)
+    return number != 0.0 && number == number
+}
+
+/// An object's primitive value: what `valueOf` or `toString` gives, in the order asked for.
+export function toPrimitive(value: int, textFirst: bool): int
+{
+    if (!isObject(value))
+    {
+        return value
+    }
+    var isDate := kindOf(value & handleMask) == kindDate
+    for (step in 0..<2)
+    {
+        var atom := (step == 0) == (textFirst || isDate) ? parser.atomToString : parser.atomValueOf
+        var method := getMember(value, atom)
+        if (failed)
+        {
+            return undefinedValue
+        }
+        if (isCallable(method))
+        {
+            var result := interpreter.invoke(method, value, [])
+            if (failed || !isObject(result))
+            {
+                return result
+            }
+        }
+    }
+    return throwError(typeError, "Cannot convert object to primitive value")
+}
+
+function textToNumber(value: int): float
+{
+    var start := memory.flatten(value)
+    mut var from := start
+    mut var to := start + memory.textLength(value)
+    while (from < to && isSpace(memory.chars[from] as int))
+    {
+        from += 1
+    }
+    while (to > from && isSpace(memory.chars[to - 1] as int))
+    {
+        to -= 1
+    }
+    if (from == to)
+    {
+        return 0.0
+    }
+    if (to - from > 2 && memory.chars[from] as int == 48 &&
+        (memory.chars[from + 1] as int | 32) == 120)
+    {
+        mut var number := 0.0
+        for (i in from + 2..<to)
+        {
+            var digit := digitValue(memory.chars[i] as int)
+            if (digit < 0 || digit > 15)
+            {
+                return 0.0 / 0.0
+            }
+            number = number * 16.0 + digit as float
+        }
+        return number
+    }
+    var length := numberLength(from, to)
+    return length == to - from ? readDecimal(from, to) : 0.0 / 0.0
+}
+
+export function isSpace(unit: int): bool =>
+    unit == 32 || unit >= 9 && unit <= 13 || unit == 0xA0 || unit == 0xFEFF || unit == 0x2028 ||
+    unit == 0x2029
+
+export function digitValue(unit: int): int
+{
+    if (unit >= 48 && unit <= 57)
+    {
+        return unit - 48
+    }
+    if (unit >= 97 && unit <= 122)
+    {
+        return unit - 87
+    }
+    if (unit >= 65 && unit <= 90)
+    {
+        return unit - 55
+    }
+    return -1
+}
+
+/// How many characters from `from` make a decimal number, 0 when none do.
+export function numberLength(from: int, to: int): int
+{
+    mut var at := from
+    if (at < to && (memory.chars[at] as int == 43 || memory.chars[at] as int == 45))
+    {
+        at += 1
+    }
+    if (to - at >= 8 && memory.toText(memory.newString(at, 8)) == "Infinity")
+    {
+        return at + 8 - from
+    }
+    var whole := at
+    while (at < to && memory.chars[at] as int >= 48 && memory.chars[at] as int <= 57)
+    {
+        at += 1
+    }
+    mut var digits := at - whole
+    if (at < to && memory.chars[at] as int == 46)
+    {
+        var fraction := at + 1
+        at = fraction
+        while (at < to && memory.chars[at] as int >= 48 && memory.chars[at] as int <= 57)
+        {
+            at += 1
+        }
+        digits += at - fraction
+        if (digits == 0)
+        {
+            return 0
+        }
+    }
+    if (digits == 0)
+    {
+        return 0
+    }
+    if (at < to && (memory.chars[at] as int | 32) == 101)
+    {
+        mut var power := at + 1
+        if (power < to && (memory.chars[power] as int == 43 || memory.chars[power] as int == 45))
+        {
+            power += 1
+        }
+        var first := power
+        while (power < to && memory.chars[power] as int >= 48 && memory.chars[power] as int <= 57)
+        {
+            power += 1
+        }
+        if (power > first)
+        {
+            at = power
+        }
+    }
+    return at - from
+}
+
+/// The number that characters `numberLength` accepted stand for.
+export function readDecimal(from: int, to: int): float
+{
+    mut var text := memory.toText(memory.newString(from, to - from))
+    var negative := text.startsWith("-")
+    if (negative || text.startsWith("+"))
+    {
+        text = text.slice(1, text.length)
+    }
+    if (text == "Infinity")
+    {
+        return negative ? -1.0 / 0.0 : 1.0 / 0.0
+    }
+    if (text.startsWith("."))
+    {
+        text = "0" + text
+    }
+    text = text.replace(".e", ".0e").replace(".E", ".0e")
+    if (text.endsWith("."))
+    {
+        text += "0"
+    }
+    var number := float.parse(text) ?? 0.0 / 0.0
+    return negative ? -number : number
+}
+
+export function toNumber(value: int): float
+{
+    if (isNumber(value))
+    {
+        return toFloat(value)
+    }
+    if (isString(value))
+    {
+        return textToNumber(value)
+    }
+    if (isObject(value))
+    {
+        var primitive := toPrimitive(value, false)
+        return failed ? 0.0 : toNumber(primitive)
+    }
+    if (value == trueValue)
+    {
+        return 1.0
+    }
+    return value == undefinedValue ? 0.0 / 0.0 : 0.0
+}
+
+export function wrap(value: int): int => (value << 32) >> 32
+
+export function floatToInt32(number: float): int
+{
+    if (number > -9e18 && number < 9e18)
+    {
+        return wrap(number as int)
+    }
+    if (number != number || number - number != 0.0)
+    {
+        return 0
+    }
+    // Past 2^63 a double is a multiple of 2^11, so its remainder is exact.
+    var rest := number - math.trunc(number / 4294967296.0) * 4294967296.0
+    return wrap(rest as int)
+}
+
+export function toInt32(value: int): int => isInt(value) ? value : floatToInt32(toNumber(value))
+
+/// A number argument as an integer, with NaN as 0 and infinities as very large.
+export function toInteger(value: int): int
+{
+    if (isInt(value))
+    {
+        return value
+    }
+    var number := toNumber(value)
+    if (number != number)
+    {
+        return 0
+    }
+    return number.max(-9e15).min(9e15) as int
+}
+
+export function numberText(number: float): string
+{
+    if (number != number)
+    {
+        return "NaN"
+    }
+    if (number - number != 0.0)
+    {
+        return number > 0.0 ? "Infinity" : "-Infinity"
+    }
+    if (number == 0.0)
+    {
+        return "0"
+    }
+    var text := "{number}"
+    return text.endsWith(".0") ? text.slice(0, text.length - 2) : text
+}
+
+/// An integer's decimal digits as a string value.
+function intText(value: int): int
+{
+    if (value >= 0 && value < 10)
+    {
+        return memory.charString(48 + value)
+    }
+    var start := memory.charTop
+    if (value < 0)
+    {
+        memory.addChar(45)
+    }
+    var size := value.abs()
+    mut var unit := 1
+    while (unit * 10 <= size)
+    {
+        unit *= 10
+    }
+    while (unit > 0)
+    {
+        memory.addChar(48 + size / unit % 10)
+        unit /= 10
+    }
+    return memory.endText(start)
+}
+
+export function toStringValue(value: int): int
+{
+    if (isString(value))
+    {
+        return value
+    }
+    if (isInt(value))
+    {
+        return intText(value)
+    }
+    if (isObject(value))
+    {
+        var primitive := toPrimitive(value, true)
+        return failed ? memory.emptyText : toStringValue(primitive)
+    }
+    if (value >= miscTag && value < doubleOffset)
+    {
+        return valueNames[value - miscTag]
+    }
+    return memory.fromText(numberText(toFloat(value)))
+}
+
+/// What `typeof` can give, and what the values that aren't numbers, strings or objects are as text.
+mut var typeNames: int[] = []
+mut var valueNames: int[] = []
+
+export function startNames()
+{
+    for (name in ["number", "string", "function", "object", "undefined", "boolean"])
+    {
+        typeNames.push(memory.nameText(name))
+    }
+    for (name in ["undefined", "null", "false", "true", ""])
+    {
+        valueNames.push(memory.nameText(name))
+    }
+}
+
+export function typeOf(value: int): int
+{
+    if (isNumber(value))
+    {
+        return typeNames[0]
+    }
+    if (isString(value))
+    {
+        return typeNames[1]
+    }
+    if (isObject(value))
+    {
+        return typeNames[isCallable(value) ? 2 : 3]
+    }
+    if (value == undefinedValue || value == holeValue)
+    {
+        return typeNames[4]
+    }
+    return typeNames[value == nullValue ? 3 : 5]
+}
+
+export function isCallable(value: int): bool
+{
+    if (!isObject(value))
+    {
+        return false
+    }
+    var kind := kindOf(value & handleMask)
+    return kind >= kindFunction && kind <= kindBound
+}
+
+// Operators
+
+/// An arithmetic operator on operands that aren't both small integers: numbered as the parser
+/// numbers them.
+export function arithmetic(operation: int, first: int, second: int): int
+{
+    mut var left := first
+    mut var right := second
+    if (operation == 1)
+    {
+        if (isObject(left))
+        {
+            left = toPrimitive(left, false)
+        }
+        if (isObject(right) && !failed)
+        {
+            right = toPrimitive(right, false)
+        }
+        if (failed)
+        {
+            return undefinedValue
+        }
+        if (isString(left) || isString(right))
+        {
+            return concatValues(left, right)
+        }
+        return boxed(toNumber(left) + toNumber(right))
+    }
+    if (operation <= 5)
+    {
+        var a := toNumber(left)
+        var b := toNumber(right)
+        return switch (operation)
+        {
+            2 => boxed(a - b)
+            3 => boxed(a * b)
+            4 => fromFloat(a / b)
+            _ => fromFloat(remainder(a, b))
+        }
+    }
+    var a := toInt32(left)
+    var b := toInt32(right)
+    return switch (operation)
+    {
+        6 => a & b
+        7 => a | b
+        8 => a ^ b
+        9 => wrap(a << (b & 31))
+        10 => a >> (b & 31)
+        _ => memory.fromInt((a & 0xFFFFFFFF) >> (b & 31))
+    }
+}
+
+function concatValues(left: int, right: int): int
+{
+    // Native code may hold the first string while the second is made; nothing collects here.
+    var a := toStringValue(left)
+    if (failed)
+    {
+        return undefinedValue
+    }
+    var b := toStringValue(right)
+    return failed ? undefinedValue : memory.concat(a, b)
+}
+
+function remainder(a: float, b: float): float
+{
+    if (a.abs() < 9e15 && b.abs() < 9e15 && b != 0.0)
+    {
+        var x := a as int
+        var y := b as int
+        if (x as float == a && y as float == b && x > 0)
+        {
+            return (x % y) as float
+        }
+    }
+    return a % b
+}
+
+export function strictEquals(left: int, right: int): bool
+{
+    if (left == right)
+    {
+        return isInt(left) || !isNumber(left) || toFloat(left) == toFloat(left)
+    }
+    if (isNumber(left))
+    {
+        return isNumber(right) && toFloat(left) == toFloat(right)
+    }
+    return isString(left) && isString(right) && memory.sameText(left, right)
+}
+
+export function looseEquals(left: int, right: int): bool
+{
+    if (left == right || isNumber(left) && isNumber(right) || isString(left) && isString(right))
+    {
+        return strictEquals(left, right)
+    }
+    var leftEmpty := left == undefinedValue || left == nullValue
+    var rightEmpty := right == undefinedValue || right == nullValue
+    if (leftEmpty || rightEmpty)
+    {
+        return leftEmpty && rightEmpty
+    }
+    if (isObject(left) && isObject(right))
+    {
+        return false
+    }
+    if (isObject(left))
+    {
+        return looseEquals(toPrimitive(left, false), right) && !failed
+    }
+    if (isObject(right))
+    {
+        return looseEquals(left, toPrimitive(right, false)) && !failed
+    }
+    return toNumber(left) == toNumber(right)
+}
+
+/// Whether `left < right`: 1, 0, or -1 when neither order holds, as with NaN.
+export function lessThan(first: int, second: int): int
+{
+    var left := toPrimitive(first, false)
+    if (failed)
+    {
+        return 0
+    }
+    var right := toPrimitive(second, false)
+    if (failed)
+    {
+        return 0
+    }
+    if (isString(left) && isString(right))
+    {
+        return memory.compareText(left, right) < 0 ? 1 : 0
+    }
+    var a := toNumber(left)
+    var b := toNumber(right)
+    if (a < b)
+    {
+        return 1
+    }
+    return a >= b ? 0 : -1
+}
+
+/// Whether `left <= right`.
+export function atMost(left: int, right: int): bool => lessThan(right, left) == 0
+
+export function instanceOf(value: int, callee: int): bool
+{
+    if (!isCallable(callee))
+    {
+        throwError(typeError, "Right-hand side of 'instanceof' is not callable")
+        return false
+    }
+    if (!isObject(value))
+    {
+        return false
+    }
+    var maker := callee & handleMask
+    var proto := kindOf(maker) == kindFunction ? prototypeOf(maker) : getMember(
+        callee,
+        parser.atomPrototype,
+    )
+    mut var current := protoOf(value & handleMask)
+    while (isObject(current))
+    {
+        if (current == proto)
+        {
+            return true
+        }
+        current = protoOf(current & handleMask)
+    }
+    return false
+}
+
+// Properties
+
+export function protoOf(cell: int): int => shapeProto[heap[cell] & handleMask]
+
+/// A function's `prototype`, made the first time it's needed.
+function prototypeOf(cell: int): int
+{
+    if (heap[cell + 5] == holeValue)
+    {
+        var made := memory.newObject(kindPlain, memory.rootShape(objectProto, 0, 9))
+        memory.addProperty(made, parser.atomConstructor, objectTag | cell, memory.hiddenFlag)
+        heap[cell + 5] = objectTag | made
+    }
+    return heap[cell + 5]
+}
+
+// A property the engine keeps itself rather than in a slot, or a hole.
+function specialValue(cell: int, atom: int): int
+{
+    switch (kindOf(cell))
+    {
+        3 =>
+        {
+            if (atom == parser.atomLength)
+            {
+                return memory.elementCount(cell)
+            }
+        }
+        4 =>
+        {
+            if (atom == parser.atomPrototype)
+            {
+                return prototypeOf(cell)
+            }
+            var index := heap[cell + 3]
+            if (atom == parser.atomLength)
+            {
+                return compiler.fnParameters[index]
+            }
+            if (atom == parser.atomName)
+            {
+                return memory.atomText[parser.functions[index].name]
+            }
+        }
+        8 =>
+        {
+            if (atom == parser.atomLength && isString(heap[cell + 3]))
+            {
+                return memory.textLength(heap[cell + 3])
+            }
+        }
+        10 =>
+        {
+            if (atom == parser.atomSource)
+            {
+                return regexp.sourceOf(cell)
+            }
+            if (atom == parser.atomGlobal)
+            {
+                return truth(regexp.flagText(cell).contains("g"))
+            }
+            if (atom == parser.atomIgnoreCase)
+            {
+                return truth(regexp.flagText(cell).contains("i"))
+            }
+            if (atom == parser.atomMultiline)
+            {
+                return truth(regexp.flagText(cell).contains("m"))
+            }
+        }
+        12 =>
+        {
+            var place := memory.globalNames[atom] ?? -1
+            if (place >= 0)
+            {
+                return memory.globalCells[place]
+            }
+        }
+        _ => { }
+    }
+    return holeValue
+}
+
+/// An object's own property, or a hole.
+export function ownMember(cell: int, atom: int): int
+{
+    var shape := heap[cell] & handleMask
+    var slot := findSlot(shape, atom)
+    return slot >= 0 ? readSlot(cell, slotPlace(shape, slot)) : specialValue(cell, atom)
+}
+
+/// Where looking a property up in a value starts: the object, or a primitive's prototype.
+function lookupStart(value: int, atom: int): int
+{
+    if (isObject(value))
+    {
+        return value
+    }
+    if (isString(value))
+    {
+        return stringProto
+    }
+    if (isNumber(value))
+    {
+        return numberProto
+    }
+    if (value == trueValue || value == falseValue)
+    {
+        return booleanProto
+    }
+    throwError(
+        typeError,
+        "Cannot read properties of {value == nullValue ? "null" : "undefined"} (reading '{memory.toText(memory.keyText(atom))}')",
+    )
+    return nullValue
+}
+
+export function getMember(value: int, atom: int): int
+{
+    if (isString(value) && atom == parser.atomLength)
+    {
+        return memory.textLength(value)
+    }
+    mut var current := lookupStart(value, atom)
+    while (isObject(current))
+    {
+        var found := ownMember(current & handleMask, atom)
+        if (found != holeValue)
+        {
+            return found
+        }
+        current = protoOf(current & handleMask)
+    }
+    return undefinedValue
+}
+
+/// `getMember` for the lookup whose words are at `place` in the code, which it remembers the
+/// answer in.
+export function getAndRemember(value: int, atom: int, place: int): int
+{
+    if (!isObject(value))
+    {
+        return getMember(value, atom)
+    }
+    var cell := value & handleMask
+    var shape := heap[cell] & handleMask
+    mut var current := value
+    mut var data := missingPlace | protoBit
+    mut var result := undefinedValue
+    while (isObject(current))
+    {
+        var holder := current & handleMask
+        var holderShape := heap[holder] & handleMask
+        var slot := findSlot(holderShape, atom)
+        if (slot >= 0)
+        {
+            var at := slotPlace(holderShape, slot)
+            result = readSlot(holder, at)
+            data = holder == cell ? (at > 0 ? at : -1) : protoBit | (at > 0 ? holder + at : heap[holder + 2] - at)
+            break
+        }
+        var special := specialValue(holder, atom)
+        if (special != holeValue)
+        {
+            return special
+        }
+        // Functions make their prototype late, and globals come and go without a new shape.
+        if (kindOf(holder) == kindGlobal)
+        {
+            data = -1
+        }
+        current = protoOf(holder)
+    }
+    if (data < 0 || memory.shapeDictionary[shape] >= 0 || data >= protoBit &&
+        kindOf(cell) == kindGlobal)
+    {
+        return result
+    }
+    var key := heap[cell] & shapeMask
+    if (code[place + 4] != memory.protoEpoch)
+    {
+        // What was remembered about prototypes no longer holds.
+        if (code[place + 1] >= protoBit)
+        {
+            code[place] = -1
+        }
+        if (code[place + 3] >= protoBit)
+        {
+            code[place + 2] = -1
+        }
+        code[place + 4] = memory.protoEpoch
+    }
+    if (code[place] != -1)
+    {
+        code[place + 2] = code[place]
+        code[place + 3] = code[place + 1]
+    }
+    code[place] = key
+    code[place + 1] = data
+    return result
+}
+
+export function setMember(value: int, atom: int, item: int)
+{
+    if (!isObject(value))
+    {
+        if (value == undefinedValue || value == nullValue)
+        {
+            throwError(
+                typeError,
+                "Cannot set properties of {value == nullValue ? "null" : "undefined"} (setting '{memory.toText(memory.keyText(atom))}')",
+            )
+        }
+        return
+    }
+    var cell := value & handleMask
+    var shape := heap[cell] & handleMask
+    var slot := findSlot(shape, atom)
+    if (slot >= 0)
+    {
+        if ((memory.foundFlags & memory.readOnlyFlag) == 0)
+        {
+            writeSlot(cell, slotPlace(shape, slot), item)
+        }
+        return
+    }
+    var kind := kindOf(cell)
+    if (kind == kindArray && atom == parser.atomLength)
+    {
+        var length := toNumber(item)
+        if (!(length >= 0.0 && length < 4294967296.0 && math.floor(length) == length))
+        {
+            throwError(rangeError, "Invalid array length")
+        }
+        else
+        {
+            setLength(cell, length as int)
+        }
+        return
+    }
+    if (kind == kindFunction && atom == parser.atomPrototype)
+    {
+        heap[cell + 5] = item
+        heap[cell + 6] = 0
+        return
+    }
+    if (kind == kindGlobal)
+    {
+        memory.globalCells[memory.globalCell(atom)] = item
+        return
+    }
+    memory.addProperty(cell, atom, item, 0)
+}
+
+/// `setMember` for the assignment whose words are at `place` in the code.
+export function setAndRemember(value: int, atom: int, item: int, place: int)
+{
+    if (!isObject(value))
+    {
+        setMember(value, atom, item)
+        return
+    }
+    var cell := value & handleMask
+    var before := heap[cell] & shapeMask
+    var known := findSlot(before & handleMask, atom) >= 0
+    var flags := memory.foundFlags
+    setMember(value, atom, item)
+    var shape := heap[cell] & handleMask
+    if (memory.shapeDictionary[shape] >= 0)
+    {
+        return
+    }
+    var slot := findSlot(shape, atom)
+    if (slot < 0)
+    {
+        return
+    }
+    var at := slotPlace(shape, slot)
+    if (at < 0 || before >= protoBit && !known || known && (flags & memory.readOnlyFlag) != 0)
+    {
+        return
+    }
+    code[place] = before
+    code[place + 1] = at
+    code[place + 2] = known ? 0 : shape - before
+}
+
+export function setLength(cell: int, length: int)
+{
+    if (length > 100_000_000)
+    {
+        throwError(rangeError, "Array too large for this engine")
+        return
+    }
+    memory.resizeElements(cell, length)
+}
+
+/// A property key: an atom, or -1 - index.
+export function toKey(value: int): int
+{
+    if (isInt(value) && value >= 0)
+    {
+        return -1 - value
+    }
+    if (isNumber(value))
+    {
+        var whole := fromFloat(toFloat(value))
+        if (isInt(whole) && whole >= 0)
+        {
+            return -1 - whole
+        }
+    }
+    return memory.keyOf(toStringValue(value))
+}
+
+/// Whether any object has a property named by a number too large for its elements.
+mut var hasSparse: bool = false
+
+function sparseAtom(index: int): int => memory.atomOf("\u{0}{index}")
+
+export function getKeyed(value: int, key: int): int
+{
+    if (key > 0)
+    {
+        return getMember(value, key)
+    }
+    var index := -1 - key
+    if (isString(value))
+    {
+        if (index < memory.textLength(value))
+        {
+            return memory.charString(memory.charAt(value, index))
+        }
+        return undefinedValue
+    }
+    mut var current := lookupStart(value, key)
+    while (isObject(current))
+    {
+        var found := ownElement(current & handleMask, index)
+        if (found != holeValue)
+        {
+            return found
+        }
+        current = protoOf(current & handleMask)
+    }
+    return undefinedValue
+}
+
+export function ownElement(cell: int, index: int): int
+{
+    var block := heap[cell + 1]
+    if (index < heap[block + 1])
+    {
+        var found := heap[block + 2 + index]
+        if (found != holeValue)
+        {
+            return found
+        }
+    }
+    if (kindOf(cell) == kindBoxed && isString(heap[cell + 3]) &&
+        index < memory.textLength(heap[cell + 3]))
+    {
+        return getKeyed(heap[cell + 3], -1 - index)
+    }
+    return hasSparse ? ownMember(cell, sparseAtom(index)) : holeValue
+}
+
+export function setKeyed(value: int, key: int, item: int)
+{
+    if (key > 0)
+    {
+        setMember(value, key, item)
+        return
+    }
+    if (!isObject(value))
+    {
+        if (value == undefinedValue || value == nullValue)
+        {
+            throwError(
+                typeError,
+                "Cannot set properties of {value == nullValue ? "null" : "undefined"}",
+            )
+        }
+        return
+    }
+    var cell := value & handleMask
+    var index := -1 - key
+    var count := memory.elementCount(cell)
+    if (index > count + 10000 && index > count * 4 &&
+        (kindOf(cell) != kindArray || index > 50_000_000))
+    {
+        if (kindOf(cell) == kindArray)
+        {
+            throwError(rangeError, "Array too large for this engine")
+            return
+        }
+        hasSparse = true
+        setMember(value, sparseAtom(index), item)
+        return
+    }
+    memory.putElement(cell, index, item)
+}
+
+export function getIndexed(value: int, key: int): int
+{
+    if (isInt(key) && key >= 0)
+    {
+        return getKeyed(value, -1 - key)
+    }
+    var known := toKey(key)
+    return failed ? undefinedValue : getKeyed(value, known)
+}
+
+export function setIndexed(value: int, key: int, item: int)
+{
+    var known := toKey(key)
+    if (!failed)
+    {
+        setKeyed(value, known, item)
+    }
+}
+
+export function ownKeyed(cell: int, key: int): int =>
+    key > 0 ? ownMember(cell, key) : ownElement(cell, -1 - key)
+
+export function hasKeyed(value: int, key: int): bool
+{
+    mut var current := value
+    while (isObject(current))
+    {
+        if (ownKeyed(current & handleMask, key) != holeValue)
+        {
+            return true
+        }
+        current = protoOf(current & handleMask)
+    }
+    return false
+}
+
+export function deleteKeyed(value: int, key: int)
+{
+    if (!isObject(value))
+    {
+        return
+    }
+    var cell := value & handleMask
+    if (key > 0)
+    {
+        if (findSlot(heap[cell] & handleMask, key) >= 0)
+        {
+            memory.removeProperty(cell, key)
+        }
+        else if (kindOf(cell) == kindGlobal && memory.globalNames.containsKey(key))
+        {
+            memory.globalCells[memory.globalCell(key)] = holeValue
+        }
+        return
+    }
+    var index := -1 - key
+    if (index < memory.elementCount(cell))
+    {
+        heap[heap[cell + 1] + 2 + index] = holeValue
+    }
+    else if (hasSparse && findSlot(heap[cell] & handleMask, sparseAtom(index)) >= 0)
+    {
+        memory.removeProperty(cell, sparseAtom(index))
+    }
+}
+
+/// An object's own keys: indexes first, then names in the order they were added.
+export function ownKeys(cell: int, hidden: bool): int[]
+{
+    mut var keys: int[] = []
+    for (i in 0..<memory.elementCount(cell))
+    {
+        if (heap[heap[cell + 1] + 2 + i] != holeValue)
+        {
+            keys.push(-1 - i)
+        }
+    }
+    if (kindOf(cell) == kindGlobal)
+    {
+        for ((atom, place) in memory.globalNames)
+        {
+            if (memory.globalCells[place] != holeValue)
+            {
+                keys.push(atom)
+            }
+        }
+    }
+    keys += memory.ownAtoms(cell, hidden)
+    return keys
+}
+
+/// The keys `for ... in` visits, as an array of strings.
+export function enumerate(value: int): int
+{
+    var keys := memory.newArray()
+    if (isString(value))
+    {
+        for (i in 0..<memory.textLength(value))
+        {
+            memory.putElement(keys, i, toStringValue(i))
+        }
+        return objectTag | keys
+    }
+    mut var current := value
+    mut var seen: Set<int> = []
+    while (isObject(current))
+    {
+        var cell := current & handleMask
+        for (key in ownKeys(cell, false))
+        {
+            if (current != value && seen.contains(key))
+            {
+                continue
+            }
+            seen.add(key)
+            memory.putElement(
+                keys,
+                memory.elementCount(keys),
+                key > 0 ? memory.atomText[key] : toStringValue(-1 - key),
+            )
+        }
+        for (atom in memory.ownAtoms(cell, true))
+        {
+            seen.add(atom)
+        }
+        current = protoOf(cell)
+    }
+    return objectTag | keys
+}

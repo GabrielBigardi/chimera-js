@@ -1,0 +1,1439 @@
+/// JavaScript values and the heap they live in.
+///
+/// A value is one 64-bit integer. Small integers (those that fit 32 bits) are themselves; doubles
+/// are their bits plus 2^49; everything else has 1 in its top 16 bits: objects and strings, with
+/// their place in the heap in the low 32 bits, and `undefined`, `null`, `true` and `false`.
+///
+/// The heap is one list of integers cut into pages of 4096 words. A page holds cells of one size,
+/// or is part of a large cell. Cells never move, and `collect` marks the ones in use from the
+/// registers, globals and shapes, then puts the rest on free lists.
+///
+/// An object is a header, its elements (array items), its overflow slots, and slots for
+/// properties. Which property is in which slot is the shape's business: objects made the same way
+/// share a shape, so code can remember where a shape keeps a property.
+
+export var doubleOffset: int = 0x2000000000000
+export var objectTag: int = 0x1000000000000
+export var stringTag: int = 0x1000100000000
+export var miscTag: int = 0x1000200000000
+export var undefinedValue: int = 0x1000200000000
+export var nullValue: int = 0x1000200000001
+export var falseValue: int = 0x1000200000002
+export var trueValue: int = 0x1000200000003
+
+/// A missing array element, or a variable that doesn't exist.
+export var holeValue: int = 0x1000200000004
+
+export var handleMask: int = 0xFFFFFFFF
+
+/// In a header, on an object some shape has as its prototype.
+export var protoBit: int = 0x100000000
+var indexBit: int = 0x200000000
+export var shapeMask: int = 0x1FFFFFFFF
+var markBit: int = 0x1000000000000
+
+export var kindBlock: int = 1
+export var kindPlain: int = 2
+export var kindArray: int = 3
+export var kindFunction: int = 4
+export var kindNative: int = 5
+export var kindBound: int = 6
+export var kindError: int = 7
+export var kindBoxed: int = 8
+export var kindDate: int = 9
+export var kindRegExp: int = 10
+export var kindArguments: int = 11
+export var kindGlobal: int = 12
+export var kindContext: int = 13
+export var kindString: int = 14
+
+export mut var heap: int[] = []
+
+/// The registers of every running function, one after another.
+export mut var regs: int[] = []
+
+/// One past the last register in use, and past the last one used since the last collection.
+export mut var regTop: int = 0
+export mut var regHigh: int = 0
+
+// Values
+
+export function bitsOf(value: float): int
+{
+    mut var bits := value
+    unsafe
+    {
+        return *(&bits as int*)
+    }
+}
+
+export function fromBits(value: int): float
+{
+    mut var bits := value
+    unsafe
+    {
+        return *(&bits as float*)
+    }
+}
+
+export function isInt(value: int): bool => value >= -2147483648 && value <= 2147483647
+
+export function isObject(value: int): bool => value >= objectTag && value < stringTag
+
+export function isString(value: int): bool => value >= stringTag && value < miscTag
+
+export function isNumber(value: int): bool => value < objectTag || value >= doubleOffset
+
+export function truth(value: bool): int => value ? trueValue : falseValue
+
+/// The number a number value holds.
+export function toFloat(value: int): float =>
+    isInt(value) ? value as float : fromBits(value &- doubleOffset)
+
+/// A double as a value, as a small integer when it is one.
+export function fromFloat(value: float): int
+{
+    if (value >= -2147483648.0 && value <= 2147483647.0)
+    {
+        var whole := value as int
+        if (whole as float == value && (whole != 0 || bitsOf(value) == 0))
+        {
+            return whole
+        }
+    }
+    return bitsOf(value) &+ doubleOffset
+}
+
+/// A double as a value, left a double even when it's whole, which is quicker.
+export function boxed(value: float): int => bitsOf(value) &+ doubleOffset
+
+/// An integer of any size as a value.
+export function fromInt(value: int): int => isInt(value) ? value : boxed(value as float)
+
+// Pages and cells
+
+// What each page holds: 0 when free, its cells' size when that's at most 1024, 1024 plus how many
+// pages a large cell takes on its first page, and -1 on the others.
+mut var pageCell: int[] = []
+mut var freeCells: int[] = []
+mut var sizeFor: int[] = []
+mut var zeroPage: int[] = []
+mut var nextFree: int = 0
+mut var usedPages: int = 0
+mut var pageLimit: int = 512
+
+/// Set when enough was allocated that the interpreter should collect at its next safe point.
+export mut var collectDue: bool = false
+export mut var collections: int = 0
+
+/// An elements block with nothing in it, which every object starts with.
+export var emptyElements: int = 8
+
+export function startHeap()
+{
+    for (_ in 0..<4096)
+    {
+        zeroPage.push(0)
+    }
+    heap += zeroPage
+    pageCell.push(1025)
+    heap[emptyElements] = kindBlock << 40
+    heap[16] = undefinedValue
+    nextFree = 1
+    var sizes := [
+        4,
+        6,
+        8,
+        10,
+        12,
+        16,
+        20,
+        24,
+        32,
+        40,
+        48,
+        64,
+        80,
+        96,
+        128,
+        160,
+        192,
+        256,
+        320,
+        384,
+        512,
+        680,
+        1024,
+    ]
+    mut var at := 0
+    for (words in 0..=1024)
+    {
+        if (words > sizes[at])
+        {
+            at += 1
+        }
+        sizeFor.push(sizes[at])
+        freeCells.push(0)
+    }
+    for (_ in 0..<8)
+    {
+        regs += zeroPage
+    }
+}
+
+/// Makes room for registers up to `end` and some to spare; returns whether there may be so many.
+export function growRegisters(end: int): bool
+{
+    if (end > 1_000_000)
+    {
+        return false
+    }
+    while (regs.length < end + 1000)
+    {
+        regs += regs
+    }
+    return true
+}
+
+// Finds `span` free pages in a row, or adds them to the heap; returns the first.
+function takePages(span: int): int
+{
+    mut var page := nextFree
+    mut var found := 0
+    while (page < pageCell.length)
+    {
+        if (pageCell[page] == 0)
+        {
+            found += 1
+            if (found == span)
+            {
+                break
+            }
+        }
+        else
+        {
+            found = 0
+        }
+        page += 1
+    }
+    mut var first := 0
+    if (found == span)
+    {
+        first = page - span + 1
+    }
+    else
+    {
+        first = pageCell.length - found
+        for (_ in found..<span)
+        {
+            heap += zeroPage
+            pageCell.push(0)
+        }
+    }
+    if (span == 1)
+    {
+        nextFree = first + 1
+    }
+    usedPages += span
+    if (usedPages > pageLimit)
+    {
+        collectDue = true
+    }
+    return first
+}
+
+function refill(size: int)
+{
+    var page := takePages(1)
+    pageCell[page] = size
+    var start := page * 4096
+    mut var cell := start + (4096 / size - 1) * size
+    mut var next := 0
+    while (cell >= start)
+    {
+        heap[cell] = 0
+        heap[cell &+ 1] = next
+        next = cell
+        cell -= size
+    }
+    freeCells[size] = next
+}
+
+/// A cell of at least `words` words, whose contents are whatever was there.
+export function allocate(words: int): int
+{
+    if (words > 1024)
+    {
+        var span := (words + 4095) >> 12
+        var page := takePages(span)
+        pageCell[page] = 1024 + span
+        for (i in 1..<span)
+        {
+            pageCell[page + i] = -1
+        }
+        return page * 4096
+    }
+    var size := sizeFor[words]
+    if (freeCells[size] == 0)
+    {
+        refill(size)
+    }
+    var cell := freeCells[size]
+    freeCells[size] = heap[cell &+ 1]
+    return cell
+}
+
+/// How many words a cell asked to hold `words` really has.
+export function roomFor(words: int): int => sizeFor[words]
+
+function cellWords(cell: int): int
+{
+    var size := pageCell[cell >> 12]
+    return size <= 1024 ? size : (size - 1024) * 4096
+}
+
+function release(cell: int)
+{
+    var page := cell >> 12
+    var size := pageCell[page]
+    if (size <= 1024)
+    {
+        heap[cell] = 0
+        heap[cell + 1] = freeCells[size]
+        freeCells[size] = cell
+        return
+    }
+    for (i in 0..<size - 1024)
+    {
+        pageCell[page + i] = 0
+    }
+    usedPages -= size - 1024
+    nextFree = nextFree.min(page)
+}
+
+// Strings: a header, the length, where the characters start in `chars` (or -1 for a rope) and a
+// rope's two halves. The header's low bits hold the string's atom once it's known.
+
+export mut var chars: u16[] = []
+export mut var charTop: int = 0
+mut var charLimit: int = 4_000_000
+mut var zeroChars: u16[] = []
+
+export function reserveChars(count: int)
+{
+    while (charTop + count > chars.length)
+    {
+        chars += zeroChars
+    }
+}
+
+/// Adds a character to the text being built, from `charTop` when it was begun.
+export function addChar(code: int)
+{
+    if (charTop == chars.length)
+    {
+        reserveChars(1)
+    }
+    chars[charTop] = (code & 0xFFFF) as u16
+    charTop += 1
+}
+
+export function newString(start: int, length: int): int
+{
+    var cell := allocate(4)
+    heap[cell] = kindString << 40
+    heap[cell &+ 1] = length
+    heap[cell &+ 2] = start
+    heap[cell &+ 3] = 0
+    if (charTop > charLimit)
+    {
+        collectDue = true
+    }
+    return stringTag | cell
+}
+
+/// The string built since `charTop` was `start`.
+export function endText(start: int): int => newString(start, charTop - start)
+
+/// The strings of one character, for the first 256 characters.
+mut var letters: int[] = []
+
+export function charString(code: int): int
+{
+    if (code < 256)
+    {
+        return letters[code]
+    }
+    var start := charTop
+    addChar(code)
+    return endText(start)
+}
+
+/// One character of a string, by its place. Reading `chars[flatten(value) + index]` in one go would
+/// read the list as it was before `flatten` added to it.
+export function charAt(value: int, index: int): int
+{
+    var start := flatten(value)
+    return chars[start &+ index] as int
+}
+
+export function textLength(value: int): int => heap[(value & handleMask) &+ 1]
+
+/// Adds a Chimera string's characters, as UTF-16, to the text being built.
+export function addText(text: string)
+{
+    for (letter in text.chars())
+    {
+        var code := letter.code
+        if (code < 0x10000)
+        {
+            addChar(code)
+        }
+        else
+        {
+            addChar(0xD800 + ((code - 0x10000) >> 10))
+            addChar(0xDC00 + ((code - 0x10000) & 0x3FF))
+        }
+    }
+}
+
+export function fromText(text: string): int
+{
+    var start := charTop
+    addText(text)
+    return endText(start)
+}
+
+/// A JavaScript string as a Chimera one.
+export function toText(value: int): string
+{
+    var start := flatten(value)
+    mut var bytes: u8[] = []
+    mut var i := 0
+    var length := textLength(value)
+    while (i < length)
+    {
+        mut var code := chars[start + i] as int
+        i += 1
+        if (code >= 0xD800 && code < 0xDC00 && i < length)
+        {
+            var low := chars[start + i] as int
+            if (low >= 0xDC00 && low < 0xE000)
+            {
+                code = 0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00)
+                i += 1
+            }
+        }
+        if (code < 0x80)
+        {
+            bytes.push(code as u8)
+        }
+        else if (code < 0x800)
+        {
+            bytes.push((0xC0 | (code >> 6)) as u8)
+            bytes.push((0x80 | (code & 63)) as u8)
+        }
+        else if (code < 0x10000)
+        {
+            bytes.push((0xE0 | (code >> 12)) as u8)
+            bytes.push((0x80 | ((code >> 6) & 63)) as u8)
+            bytes.push((0x80 | (code & 63)) as u8)
+        }
+        else
+        {
+            bytes.push((0xF0 | (code >> 18)) as u8)
+            bytes.push((0x80 | ((code >> 12) & 63)) as u8)
+            bytes.push((0x80 | ((code >> 6) & 63)) as u8)
+            bytes.push((0x80 | (code & 63)) as u8)
+        }
+    }
+    return string.fromUtf8Lossy(bytes)
+}
+
+mut var pieces: int[] = []
+
+/// Where a string's characters start in `chars`, after joining a rope's pieces.
+export function flatten(value: int): int
+{
+    var cell := value & handleMask
+    var start := heap[cell &+ 2]
+    if (start >= 0)
+    {
+        return start
+    }
+    var length := heap[cell &+ 1]
+    reserveChars(length)
+    var first := charTop
+    charTop += length
+    mut var end := charTop
+    pieces.push(cell)
+    while (pieces.length > 0)
+    {
+        var piece := pieces.pop() ?? 0
+        var from := heap[piece &+ 2]
+        if (from < 0)
+        {
+            var halves := heap[piece &+ 3]
+            pieces.push(halves & handleMask)
+            pieces.push(halves >> 32)
+        }
+        else
+        {
+            var count := heap[piece &+ 1]
+            end -= count
+            for (i in 0..<count)
+            {
+                chars[end &+ i] = chars[from &+ i]
+            }
+        }
+    }
+    heap[cell &+ 2] = first
+    heap[cell &+ 3] = 0
+    return first
+}
+
+export function concat(left: int, right: int): int
+{
+    var a := left & handleMask
+    var b := right & handleMask
+    var leftLength := heap[a &+ 1]
+    var rightLength := heap[b &+ 1]
+    if (leftLength == 0)
+    {
+        return right
+    }
+    if (rightLength == 0)
+    {
+        return left
+    }
+    var total := leftLength + rightLength
+    var leftStart := heap[a &+ 2]
+    var rightStart := heap[b &+ 2]
+    if (leftStart >= 0 && rightStart >= 0)
+    {
+        // A string that ends where the characters end grows in place.
+        if (leftStart + leftLength == charTop)
+        {
+            reserveChars(rightLength)
+            for (i in 0..<rightLength)
+            {
+                chars[charTop &+ i] = chars[rightStart &+ i]
+            }
+            charTop += rightLength
+            return newString(leftStart, total)
+        }
+        if (total <= 32)
+        {
+            reserveChars(total)
+            var start := charTop
+            for (i in 0..<leftLength)
+            {
+                chars[start &+ i] = chars[leftStart &+ i]
+            }
+            for (i in 0..<rightLength)
+            {
+                chars[start &+ leftLength &+ i] = chars[rightStart &+ i]
+            }
+            charTop += total
+            return newString(start, total)
+        }
+    }
+    var cell := allocate(4)
+    heap[cell] = kindString << 40
+    heap[cell &+ 1] = total
+    heap[cell &+ 2] = -1
+    heap[cell &+ 3] = a | (b << 32)
+    return stringTag | cell
+}
+
+/// Part of a string, which shares its characters.
+export function substring(value: int, from: int, to: int): int
+{
+    if (to <= from)
+    {
+        return emptyText
+    }
+    if (from == 0 && to == textLength(value))
+    {
+        return value
+    }
+    var start := flatten(value)
+    if (to == from + 1)
+    {
+        var code := chars[start + from] as int
+        if (code < 256)
+        {
+            return letters[code]
+        }
+    }
+    return newString(start + from, to - from)
+}
+
+export mut var emptyText: int = 0
+
+export function sameText(left: int, right: int): bool
+{
+    if (left == right)
+    {
+        return true
+    }
+    var length := textLength(left)
+    if (length != textLength(right))
+    {
+        return false
+    }
+    var a := heap[left & handleMask] & shapeMask
+    var b := heap[right & handleMask] & shapeMask
+    // Two strings whose atoms are both known are equal when the atoms are.
+    if (a != 0 && b != 0 && ((heap[left & handleMask] | heap[right & handleMask]) & indexBit) == 0)
+    {
+        return a == b
+    }
+    var x := flatten(left)
+    var y := flatten(right)
+    for (i in 0..<length)
+    {
+        if (chars[x &+ i] != chars[y &+ i])
+        {
+            return false
+        }
+    }
+    return true
+}
+
+/// Less than 0, 0 or more than 0, as `left` sorts before, with or after `right`.
+export function compareText(left: int, right: int): int
+{
+    var x := flatten(left)
+    var y := flatten(right)
+    var a := textLength(left)
+    var b := textLength(right)
+    for (i in 0..<a.min(b))
+    {
+        var difference := chars[x &+ i] as int - chars[y &+ i] as int
+        if (difference != 0)
+        {
+            return difference
+        }
+    }
+    return a - b
+}
+
+// Atoms: property names, each with one number. Array indexes are keys of their own: -1 - index.
+
+export mut var atomText: int[] = [0]
+mut var atomHash: int[] = [0]
+mut var atomTable: int[] = []
+
+function hashText(start: int, length: int): int
+{
+    mut var hash := 5381 + length
+    for (i in 0..<length)
+    {
+        hash = (hash &* 33 ^ (chars[start &+ i] as int)) & 0xFFFFFFFF
+    }
+    return hash ^ (hash >> 15)
+}
+
+/// The key a string names: its atom, or -1 - index for an array index.
+export function keyOf(value: int): int
+{
+    var cell := value & handleMask
+    var header := heap[cell]
+    if ((header & indexBit) != 0)
+    {
+        return -1 - (header & handleMask)
+    }
+    if ((header & handleMask) != 0)
+    {
+        return header & handleMask
+    }
+    var start := flatten(value)
+    var length := heap[cell &+ 1]
+    if (length > 0 && length < 10)
+    {
+        var first := chars[start] as int
+        if (first >= 48 && first <= 57 && (first != 48 || length == 1))
+        {
+            mut var index := 0
+            mut var digits := true
+            for (i in 0..<length)
+            {
+                var digit := chars[start + i] as int - 48
+                if (digit < 0 || digit > 9)
+                {
+                    digits = false
+                }
+                index = index * 10 + digit
+            }
+            if (digits)
+            {
+                heap[cell] = header | indexBit | index
+                return -1 - index
+            }
+        }
+    }
+    var hash := hashText(start, length)
+    mut var at := hash & (atomTable.length - 1)
+    while (atomTable[at] != 0)
+    {
+        var atom := atomTable[at]
+        if (atomHash[atom] == hash)
+        {
+            var other := atomText[atom] & handleMask
+            if (heap[other + 1] == length)
+            {
+                var from := heap[other + 2]
+                mut var same := true
+                for (i in 0..<length)
+                {
+                    if (chars[from &+ i] != chars[start &+ i])
+                    {
+                        same = false
+                    }
+                }
+                if (same)
+                {
+                    heap[cell] = header | atom
+                    return atom
+                }
+            }
+        }
+        at = (at + 1) & (atomTable.length - 1)
+    }
+    var atom := atomText.length
+    atomText.push(value)
+    atomHash.push(hash)
+    atomTable[at] = atom
+    heap[cell] = header | atom
+    if (atom * 2 > atomTable.length)
+    {
+        mut var larger: int[] = []
+        for (_ in 0..<atomTable.length * 4)
+        {
+            larger.push(0)
+        }
+        for (other in 1..<atomText.length)
+        {
+            mut var place := atomHash[other] & (larger.length - 1)
+            while (larger[place] != 0)
+            {
+                place = (place + 1) & (larger.length - 1)
+            }
+            larger[place] = other
+        }
+        atomTable = larger
+    }
+    return atom
+}
+
+export function atomOf(text: string): int => keyOf(fromText(text))
+
+/// The one string value for a name, kept for good.
+export function nameText(text: string): int
+{
+    var atom := atomOf(text)
+    return atomText[atom]
+}
+
+/// The string for a key.
+export function keyText(key: int): int => key > 0 ? atomText[key] : fromText("{-1 - key}")
+
+// Shapes. Each adds one property to its parent's; the first of a family has none but may reserve
+// slots for the engine. A dictionary shape belongs to one object and keeps its slots in a map.
+
+export mut var shapeProto: int[] = [0]
+export mut var shapeParent: int[] = [0]
+export mut var shapeKey: int[] = [0]
+export mut var shapeFlags: int[] = [0]
+
+/// How many slots the shape uses, how many of them the engine reserves, and how many fit in the
+/// object itself.
+export mut var shapeCount: int[] = [0]
+export mut var shapeReserved: int[] = [0]
+export mut var shapeInline: int[] = [0]
+export mut var shapeDictionary: int[] = [-1]
+mut var dictionaries: Map<int, int>[] = []
+mut var transitions: Map<int, int> = [:]
+mut var rootShapes: Map<int, int> = [:]
+
+/// Counts changes to objects that are prototypes, which remembered lookups check.
+export mut var protoEpoch: int = 1
+
+mut var lookupKeys: int[] = []
+mut var lookupSlots: int[] = []
+
+export var hiddenFlag: int = 1
+export var readOnlyFlag: int = 2
+
+function newShape(
+    proto: int,
+    parent: int,
+    key: int,
+    flags: int,
+    count: int,
+    reserved: int,
+    inlineSlots: int,
+): int
+{
+    shapeProto.push(proto)
+    shapeParent.push(parent)
+    shapeKey.push(key)
+    shapeFlags.push(flags)
+    shapeCount.push(count)
+    shapeReserved.push(reserved)
+    shapeInline.push(inlineSlots)
+    shapeDictionary.push(-1)
+    return shapeProto.length - 1
+}
+
+/// The shape of objects with prototype `proto` and no properties yet.
+export function rootShape(proto: int, reserved: int, inlineSlots: int): int
+{
+    var key := (proto & 0x1FFFFFFFFFFFF) * 4096 + reserved * 256 + inlineSlots
+    var known := rootShapes[key] ?? 0
+    if (known != 0)
+    {
+        return known
+    }
+    if (isObject(proto))
+    {
+        var cell := proto & handleMask
+        heap[cell] = heap[cell] | protoBit
+        protoEpoch += 1
+    }
+    var shape := newShape(proto, 0, 0, 0, reserved, reserved, inlineSlots)
+    rootShapes[key] = shape
+    return shape
+}
+
+export mut var foundFlags: int = 0
+
+/// The slot a shape keeps a property in, or -1; sets `foundFlags`.
+export function findSlot(shape: int, atom: int): int
+{
+    if (shapeDictionary[shape] >= 0)
+    {
+        var entry := dictionaries[shapeDictionary[shape]][atom] ?? -1
+        if (entry < 0)
+        {
+            return -1
+        }
+        foundFlags = entry & 3
+        return entry >> 2
+    }
+    var key := (shape << 32) | atom
+    var at := (shape &* 31 &+ atom) & 8191
+    if (lookupKeys[at] == key)
+    {
+        var entry := lookupSlots[at]
+        foundFlags = entry & 3
+        return entry >> 2
+    }
+    mut var current := shape
+    mut var slot := -1
+    foundFlags = 0
+    while (current != 0)
+    {
+        if (shapeKey[current] == atom)
+        {
+            slot = shapeCount[current] - 1
+            foundFlags = shapeFlags[current]
+            break
+        }
+        current = shapeParent[current]
+    }
+    lookupKeys[at] = key
+    lookupSlots[at] = slot * 4 + foundFlags
+    return slot
+}
+
+/// Where a slot is: its distance from the object when it's inside, or minus its place in the
+/// overflow block.
+export function slotPlace(shape: int, slot: int): int
+{
+    var inside := shapeInline[shape]
+    return slot < inside ? 3 + slot : inside - slot - 2
+}
+
+export function readSlot(cell: int, place: int): int =>
+    place > 0 ? heap[cell &+ place] : heap[heap[cell &+ 2] &- place]
+
+export function writeSlot(cell: int, place: int, value: int)
+{
+    if (place > 0)
+    {
+        heap[cell &+ place] = value
+    }
+    else
+    {
+        heap[heap[cell &+ 2] &- place] = value
+    }
+}
+
+function setShape(cell: int, shape: int)
+{
+    heap[cell] = (heap[cell] & ~handleMask) | shape
+}
+
+// Gives an object its own dictionary shape, for one with many or deleted properties.
+function toDictionary(cell: int): int
+{
+    var shape := heap[cell] & handleMask
+    if (shapeDictionary[shape] >= 0)
+    {
+        return shape
+    }
+    mut var chain: int[] = []
+    mut var current := shape
+    while (current != 0)
+    {
+        if (shapeKey[current] != 0)
+        {
+            chain.push(current)
+        }
+        current = shapeParent[current]
+    }
+    mut var slots: Map<int, int> = [:]
+    for (link in chain.reversed())
+    {
+        slots[shapeKey[link]] = (shapeCount[link] - 1) * 4 + shapeFlags[link]
+    }
+    var own := newShape(
+        shapeProto[shape],
+        0,
+        0,
+        0,
+        shapeCount[shape],
+        shapeReserved[shape],
+        shapeInline[shape],
+    )
+    shapeDictionary[own] = dictionaries.length
+    dictionaries.push(slots)
+    setShape(cell, own)
+    if ((heap[cell] & protoBit) != 0)
+    {
+        protoEpoch += 1
+    }
+    return own
+}
+
+/// Adds a property an object doesn't have.
+export function addProperty(cell: int, atom: int, value: int, flags: int)
+{
+    mut var shape := heap[cell] & handleMask
+    if ((heap[cell] & protoBit) != 0)
+    {
+        protoEpoch += 1
+    }
+    if (shapeDictionary[shape] < 0 && shapeCount[shape] - shapeReserved[shape] >= 64)
+    {
+        shape = toDictionary(cell)
+    }
+    var slot := shapeCount[shape]
+    if (shapeDictionary[shape] >= 0)
+    {
+        dictionaries[shapeDictionary[shape]][atom] = slot * 4 + flags
+        shapeCount[shape] = slot + 1
+    }
+    else
+    {
+        var key := (shape << 32) | (atom << 2) | flags
+        mut var next := transitions[key] ?? 0
+        if (next == 0)
+        {
+            next = newShape(
+                shapeProto[shape],
+                shape,
+                atom,
+                flags,
+                slot + 1,
+                shapeReserved[shape],
+                shapeInline[shape],
+            )
+            transitions[key] = next
+        }
+        shape = next
+    }
+    var place := slotPlace(shape, slot)
+    if (place < 0)
+    {
+        var block := heap[cell + 2]
+        var needed := 1 - place
+        if (block == 0 || cellWords(block) < needed)
+        {
+            var larger := allocate((needed * 2).max(6))
+            var words := cellWords(larger)
+            heap[larger] = kindBlock << 40
+            heap[larger + 1] = words - 2
+            for (i in 2..<words)
+            {
+                heap[larger &+ i] = undefinedValue
+            }
+            if (block != 0)
+            {
+                for (i in 2..<cellWords(block))
+                {
+                    heap[larger &+ i] = heap[block &+ i]
+                }
+                release(block)
+            }
+            heap[cell + 2] = larger
+        }
+    }
+    writeSlot(cell, place, value)
+    setShape(cell, shape)
+}
+
+/// Removes a named property an object has.
+export function removeProperty(cell: int, atom: int)
+{
+    var shape := toDictionary(cell)
+    var slot := findSlot(shape, atom)
+    if (slot < 0)
+    {
+        return
+    }
+    writeSlot(cell, slotPlace(shape, slot), undefinedValue)
+    dictionaries[shapeDictionary[shape]].remove(atom)
+    protoEpoch += 1
+}
+
+/// Gives an object another prototype.
+export function setProto(cell: int, proto: int)
+{
+    var shape := toDictionary(cell)
+    rootShape(proto, 0, 4)
+    shapeProto[shape] = proto
+    protoEpoch += 1
+}
+
+/// The names of an object's own properties, in the order they were added.
+export function ownAtoms(cell: int, hidden: bool): int[]
+{
+    var shape := heap[cell] & handleMask
+    mut var atoms: int[] = []
+    if (shapeDictionary[shape] >= 0)
+    {
+        for ((atom, entry) in dictionaries[shapeDictionary[shape]])
+        {
+            if (hidden || (entry & hiddenFlag) == 0)
+            {
+                atoms.push(atom)
+            }
+        }
+        return atoms
+    }
+    mut var current := shape
+    while (current != 0)
+    {
+        if (shapeKey[current] != 0 && (hidden || (shapeFlags[current] & hiddenFlag) == 0))
+        {
+            atoms.push(shapeKey[current])
+        }
+        current = shapeParent[current]
+    }
+    return atoms.reversed()
+}
+
+// Objects
+
+export function newObject(kind: int, shape: int): int
+{
+    var cell := allocate(3 &+ shapeInline[shape])
+    heap[cell] = (kind << 40) | shape
+    heap[cell &+ 1] = emptyElements
+    heap[cell &+ 2] = 0
+    return cell
+}
+
+export function kindOf(cell: int): int => (heap[cell] >> 40) & 0xFF
+
+export function elementCount(cell: int): int => heap[heap[cell &+ 1] &+ 1]
+
+/// Makes room for `count` elements, which stay as they are.
+export function reserveElements(cell: int, count: int)
+{
+    var block := heap[cell &+ 1]
+    var words := block == emptyElements ? 0 : cellWords(block) - 2
+    if (count <= words)
+    {
+        return
+    }
+    var larger := allocate(count + 2)
+    heap[larger] = kindBlock << 40
+    var length := heap[block &+ 1]
+    heap[larger &+ 1] = length
+    for (i in 0..<length)
+    {
+        heap[larger &+ 2 &+ i] = heap[block &+ 2 &+ i]
+    }
+    heap[cell &+ 1] = larger
+    if (block != emptyElements)
+    {
+        release(block)
+    }
+}
+
+/// Changes how many elements an object has; new ones are holes.
+export function resizeElements(cell: int, count: int)
+{
+    var length := elementCount(cell)
+    if (count == length)
+    {
+        return
+    }
+    if (count > length)
+    {
+        reserveElements(cell, count)
+        var block := heap[cell &+ 1]
+        for (i in length..<count)
+        {
+            heap[block &+ 2 &+ i] = holeValue
+        }
+    }
+    heap[heap[cell &+ 1] &+ 1] = count
+}
+
+/// Stores an element, growing the elements when it's past their end.
+export function putElement(cell: int, index: int, value: int)
+{
+    var block := heap[cell &+ 1]
+    var length := heap[block &+ 1]
+    if (index < length)
+    {
+        heap[block &+ 2 &+ index] = value
+        return
+    }
+    var words := block == emptyElements ? 0 : cellWords(block) - 2
+    if (index >= words)
+    {
+        reserveElements(cell, index + (index >> 1) + 5)
+    }
+    var current := heap[cell &+ 1]
+    for (i in length..<index)
+    {
+        heap[current &+ 2 &+ i] = holeValue
+    }
+    heap[current &+ 2 &+ index] = value
+    heap[current &+ 1] = index + 1
+}
+
+export mut var objectShape: int = 0
+export mut var arrayShape: int = 0
+
+export function newArray(): int => newObject(kindArray, arrayShape)
+
+/// A scope's captured variables: a header with their count, the scope around it, and the
+/// variables.
+export function newContext(parent: int, count: int): int
+{
+    var cell := allocate(2 &+ count)
+    heap[cell] = (kindContext << 40) | count
+    heap[cell &+ 1] = parent
+    for (i in 0..<count)
+    {
+        heap[cell &+ 2 &+ i] = undefinedValue
+    }
+    return cell
+}
+
+// Global variables, each in a cell of its own.
+
+export mut var globalCells: int[] = []
+export mut var globalNames: Map<int, int> = [:]
+
+export function globalCell(atom: int): int
+{
+    var known := globalNames[atom] ?? -1
+    if (known >= 0)
+    {
+        return known
+    }
+    globalCells.push(holeValue)
+    globalNames[atom] = globalCells.length - 1
+    return globalCells.length - 1
+}
+
+// Collection
+
+/// Values native code holds while JavaScript it called runs.
+export mut var held: int[] = []
+mut var markStack: int[] = []
+mut var markTop: int = 0
+mut var liveChars: int = 0
+
+function mark(value: int)
+{
+    if (value < objectTag || value >= miscTag)
+    {
+        return
+    }
+    var cell := value & handleMask
+    var header := heap[cell]
+    if ((header & markBit) != 0)
+    {
+        return
+    }
+    heap[cell] = header | markBit
+    if (markTop == markStack.length)
+    {
+        markStack.push(cell)
+    }
+    else
+    {
+        markStack[markTop] = cell
+    }
+    markTop = markTop &+ 1
+}
+
+function drain()
+{
+    while (markTop > 0)
+    {
+        markTop = markTop &- 1
+        var cell := markStack[markTop]
+        var header := heap[cell]
+        switch ((header >> 40) & 0xFF)
+        {
+            14 =>
+            {
+                if (heap[cell &+ 2] >= 0)
+                {
+                    liveChars += heap[cell &+ 1]
+                }
+                else
+                {
+                    var halves := heap[cell &+ 3]
+                    mark(stringTag | (halves & handleMask))
+                    mark(stringTag | (halves >> 32))
+                }
+            }
+            13 =>
+            {
+                mark(heap[cell &+ 1])
+                for (i in 0..<(header & handleMask))
+                {
+                    mark(heap[cell &+ 2 &+ i])
+                }
+            }
+            _ =>
+            {
+                var elements := heap[cell &+ 1]
+                if (elements != emptyElements)
+                {
+                    heap[elements] = heap[elements] | markBit
+                    for (i in 0..<heap[elements &+ 1])
+                    {
+                        mark(heap[elements &+ 2 &+ i])
+                    }
+                }
+                var shape := header & handleMask
+                mut var count := shapeCount[shape]
+                var inside := shapeInline[shape]
+                if (count > inside)
+                {
+                    count = inside
+                    var overflow := heap[cell &+ 2]
+                    if (overflow != 0)
+                    {
+                        heap[overflow] = heap[overflow] | markBit
+                        for (i in 0..<heap[overflow &+ 1])
+                        {
+                            mark(heap[overflow &+ 2 &+ i])
+                        }
+                    }
+                }
+                for (i in 0..<count)
+                {
+                    mark(heap[cell &+ 3 &+ i])
+                }
+            }
+        }
+    }
+}
+
+/// Frees every cell that can't be reached. Only for a moment when every value in use is in a
+/// register, a global, `held` or another object.
+export function collect()
+{
+    collections += 1
+    liveChars = 0
+    for (i in 0..<regTop)
+    {
+        mark(regs[i])
+    }
+    for (i in 0..<globalCells.length)
+    {
+        mark(globalCells[i])
+    }
+    for (i in 1..<atomText.length)
+    {
+        mark(atomText[i])
+    }
+    for (i in 1..<shapeProto.length)
+    {
+        mark(shapeProto[i])
+    }
+    for (i in 0..<letters.length)
+    {
+        mark(letters[i])
+    }
+    for (i in 0..<held.length)
+    {
+        mark(held[i])
+    }
+    drain()
+    if (charTop > charLimit)
+    {
+        compactChars()
+        charLimit = (charTop * 2).max(4_000_000)
+    }
+    for (size in 0..<freeCells.length)
+    {
+        freeCells[size] = 0
+    }
+    usedPages = 1
+    nextFree = 0
+    mut var page := 1
+    while (page < pageCell.length)
+    {
+        var size := pageCell[page]
+        if (size > 1024)
+        {
+            var span := size - 1024
+            if ((heap[page * 4096] & markBit) != 0)
+            {
+                heap[page * 4096] = heap[page * 4096] & ~markBit
+                usedPages += span
+            }
+            else
+            {
+                for (i in 0..<span)
+                {
+                    pageCell[page + i] = 0
+                }
+                if (nextFree == 0)
+                {
+                    nextFree = page
+                }
+            }
+            page += span
+            continue
+        }
+        if (size > 0)
+        {
+            var start := page * 4096
+            var before := freeCells[size]
+            mut var next := before
+            mut var live := 0
+            mut var cell := start + (4096 / size - 1) * size
+            while (cell >= start)
+            {
+                var header := heap[cell]
+                if ((header & markBit) != 0)
+                {
+                    heap[cell] = header & ~markBit
+                    live = live &+ 1
+                }
+                else
+                {
+                    heap[cell] = 0
+                    heap[cell &+ 1] = next
+                    next = cell
+                }
+                cell = cell &- size
+            }
+            if (live == 0)
+            {
+                pageCell[page] = 0
+            }
+            else
+            {
+                freeCells[size] = next
+                usedPages += 1
+            }
+        }
+        if (pageCell[page] == 0 && nextFree == 0)
+        {
+            nextFree = page
+        }
+        page += 1
+    }
+    if (nextFree == 0)
+    {
+        nextFree = pageCell.length
+    }
+    pageLimit = (usedPages * 2).max(512)
+    // What's left in registers above the ones in use would be stale at the next collection.
+    for (i in regTop..<regHigh)
+    {
+        regs[i] = 0
+    }
+    regHigh = regTop
+    collectDue = false
+}
+
+// Moves the characters of the strings in use to a new list.
+function compactChars()
+{
+    mut var fresh: u16[] = []
+    while (fresh.length < liveChars + 65536)
+    {
+        fresh += zeroChars
+    }
+    mut var top := 0
+    for (page in 1..<pageCell.length)
+    {
+        if (pageCell[page] != 4)
+        {
+            continue
+        }
+        for (i in 0..<1024)
+        {
+            var cell := page * 4096 + i * 4
+            var header := heap[cell]
+            if ((header & markBit) == 0 || ((header >> 40) & 0xFF) != kindString ||
+                heap[cell + 2] < 0)
+            {
+                continue
+            }
+            var from := heap[cell + 2]
+            var length := heap[cell + 1]
+            for (at in 0..<length)
+            {
+                fresh[top &+ at] = chars[from &+ at]
+            }
+            heap[cell + 2] = top
+            top += length
+        }
+    }
+    chars = fresh
+    charTop = top
+}
+
+/// Sets up strings and atoms; the heap comes first.
+export function startText()
+{
+    for (_ in 0..<65536)
+    {
+        zeroChars.push(0)
+    }
+    for (_ in 0..<4096)
+    {
+        atomTable.push(0)
+    }
+    for (_ in 0..<8192)
+    {
+        lookupKeys.push(-1)
+        lookupSlots.push(-4)
+    }
+    for (code in 0..<256)
+    {
+        var start := charTop
+        addChar(code)
+        letters.push(endText(start))
+    }
+    emptyText = newString(0, 0)
+    atomText[0] = emptyText
+}

@@ -1,0 +1,1477 @@
+/// The global object: `Object`, `Array`, `String`, `Math` and the others. A native function is a
+/// number that `call` switches on; its arguments are the registers after `this`.
+import { objectTag, undefinedValue, nullValue, trueValue, falseValue, holeValue, handleMask, kindPlain, kindArray, kindFunction, kindNative, kindBound, kindError, kindBoxed, kindDate, kindRegExp, heap, regs, isInt, isObject, isString, isNumber, truth, toFloat, fromFloat, boxed, fromInt } from memory
+import { failed, throwError, typeError, rangeError, toNumber, toInteger, toStringValue, getMember, getKeyed, setKeyed, setMember } from runtime
+import interpreter
+import memory
+import parser
+import regexp
+import runtime
+import std.math
+import std.time
+
+mut var randomState: int = 88172645463325252
+
+function plainObject(proto: int, room: int): int => objectTag | memory.newObject(kindPlain, memory.rootShape(proto, 0, room))
+
+function hide(object: int, name: string, value: int)
+{
+    memory.addProperty(object & handleMask, memory.atomOf(name), value, memory.hiddenFlag)
+}
+
+function native(id: int, name: string, parameters: int): int
+{
+    var cell := memory.newObject(kindNative, runtime.nativeShape)
+    heap[cell + 3] = id
+    memory.addProperty(cell, parser.atomLength, parameters, memory.hiddenFlag)
+    memory.addProperty(cell, parser.atomName, memory.fromText(name), memory.hiddenFlag)
+    return objectTag | cell
+}
+
+function method(object: int, name: string, id: int, parameters: int = 1)
+{
+    hide(object, name, native(id, name, parameters))
+}
+
+function global(name: string, value: int)
+{
+    memory.globalCells[memory.globalCell(memory.atomOf(name))] = value
+}
+
+// A constructor with its prototype, as a global.
+function makeConstructor(name: string, id: int, proto: int, parameters: int = 1): int
+{
+    var made := native(id, name, parameters)
+    hide(made, "prototype", proto)
+    hide(proto, "constructor", made)
+    global(name, made)
+    return made
+}
+
+export function start()
+{
+    runtime.startNames()
+    // Objects used before the shapes below exist: the prototypes come first, by hand.
+    runtime.objectProto = plainObject(nullValue, 13)
+    runtime.functionProto = plainObject(runtime.objectProto, 9)
+    runtime.arrayProto = plainObject(runtime.objectProto, 21)
+    runtime.stringProto = plainObject(runtime.objectProto, 29)
+    runtime.numberProto = plainObject(runtime.objectProto, 9)
+    runtime.booleanProto = plainObject(runtime.objectProto, 9)
+    runtime.regexpProto = plainObject(runtime.objectProto, 9)
+    runtime.dateProto = plainObject(runtime.objectProto, 9)
+    memory.objectShape = memory.rootShape(runtime.objectProto, 0, 5)
+    memory.arrayShape = memory.rootShape(runtime.arrayProto, 0, 3)
+    runtime.functionShape = memory.rootShape(runtime.functionProto, 4, 5)
+    runtime.nativeShape = memory.rootShape(runtime.functionProto, 1, 5)
+    runtime.globalObject = objectTag | memory.newObject(memory.kindGlobal, memory.objectShape)
+
+    method(runtime.functionProto, "call", 1)
+    method(runtime.functionProto, "apply", 2, 2)
+    method(runtime.functionProto, "bind", 3)
+    method(runtime.functionProto, "toString", 4, 0)
+
+    var object := makeConstructor("Object", 10, runtime.objectProto)
+    method(runtime.objectProto, "toString", 11, 0)
+    method(runtime.objectProto, "hasOwnProperty", 12)
+    method(runtime.objectProto, "valueOf", 13, 0)
+    method(runtime.objectProto, "isPrototypeOf", 14)
+    method(runtime.objectProto, "propertyIsEnumerable", 15)
+    method(runtime.objectProto, "toLocaleString", 11, 0)
+    method(object, "create", 16, 2)
+    method(object, "keys", 17)
+    method(object, "getPrototypeOf", 18)
+    method(object, "defineProperty", 19, 3)
+    method(object, "getOwnPropertyNames", 20)
+    method(object, "setPrototypeOf", 21, 2)
+
+    var array := makeConstructor("Array", 30, runtime.arrayProto)
+    method(array, "isArray", 31)
+    for (name, i in ["push", "pop", "shift", "unshift", "slice", "splice", "concat", "join", "reverse", "sort", "indexOf", "lastIndexOf", "forEach", "map", "filter", "reduce", "some", "every", "toString"])
+    {
+        method(runtime.arrayProto, name, 32 + i)
+    }
+
+    var stringMaker := makeConstructor("String", 60, runtime.stringProto)
+    method(stringMaker, "fromCharCode", 61)
+    for (name, i in ["charAt", "charCodeAt", "indexOf", "lastIndexOf", "substring", "substr", "slice", "split", "toLowerCase", "toUpperCase", "replace", "match", "search", "concat", "trim", "toString", "localeCompare", "valueOf"])
+    {
+        method(runtime.stringProto, name, 62 + i)
+    }
+
+    var number := makeConstructor("Number", 80, runtime.numberProto)
+    method(runtime.numberProto, "toString", 81)
+    method(runtime.numberProto, "toFixed", 82)
+    method(runtime.numberProto, "toPrecision", 83)
+    method(runtime.numberProto, "valueOf", 84, 0)
+    hide(number, "MAX_VALUE", boxed(1.7976931348623157e308))
+    hide(number, "MIN_VALUE", boxed(memory.fromBits(1)))
+    hide(number, "POSITIVE_INFINITY", boxed(1.0 / 0.0))
+    hide(number, "NEGATIVE_INFINITY", boxed(-1.0 / 0.0))
+    hide(number, "NaN", boxed(0.0 / 0.0))
+    global("isNaN", native(85, "isNaN", 1))
+    global("isFinite", native(86, "isFinite", 1))
+    global("parseInt", native(87, "parseInt", 2))
+    global("parseFloat", native(88, "parseFloat", 1))
+
+    makeConstructor("Boolean", 90, runtime.booleanProto)
+    method(runtime.booleanProto, "toString", 91, 0)
+    method(runtime.booleanProto, "valueOf", 92, 0)
+
+    var maths := plainObject(runtime.objectProto, 29)
+    global("Math", maths)
+    for (name, i in ["abs", "floor", "ceil", "round", "sqrt", "sin", "cos", "tan", "asin", "acos", "atan", "atan2", "exp", "log", "pow", "min", "max", "random"])
+    {
+        method(maths, name, 100 + i, name == "atan2" || name == "pow" ? 2 : 1)
+    }
+    var readOnly := memory.hiddenFlag | memory.readOnlyFlag
+    for ((name, value) in ["PI": 3.141592653589793, "E": 2.718281828459045, "LN2": 0.6931471805599453, "LN10": 2.302585092994046,
+        "LOG2E": 1.4426950408889634, "LOG10E": 0.4342944819032518, "SQRT2": 1.4142135623730951, "SQRT1_2": 0.7071067811865476])
+        {
+            memory.addProperty(maths & handleMask, memory.atomOf(name), boxed(value), readOnly)
+        }
+
+    makeConstructor("RegExp", 120, runtime.regexpProto, 2)
+    method(runtime.regexpProto, "exec", 121)
+    method(runtime.regexpProto, "test", 122)
+    method(runtime.regexpProto, "toString", 123, 0)
+
+    var date := makeConstructor("Date", 130, runtime.dateProto, 7)
+    method(date, "now", 131, 0)
+    method(runtime.dateProto, "getTime", 132, 0)
+    method(runtime.dateProto, "valueOf", 132, 0)
+    method(runtime.dateProto, "toString", 133, 0)
+
+    for (name, i in ["Error", "TypeError", "RangeError", "ReferenceError", "SyntaxError", "EvalError", "URIError"])
+    {
+        var proto := plainObject(i == 0 ? runtime.objectProto : runtime.errorProtos[0], 5)
+        runtime.errorProtos.push(proto)
+        makeConstructor(name, 140 + i, proto)
+        hide(proto, "name", memory.fromText(name))
+        hide(proto, "message", memory.emptyText)
+    }
+    method(runtime.errorProtos[0], "toString", 147, 0)
+    makeConstructor("Function", 152, runtime.functionProto)
+
+    global("print", native(150, "print", 1))
+    var console := plainObject(runtime.objectProto, 5)
+    method(console, "log", 150)
+    global("console", console)
+    global("eval", native(151, "eval", 1))
+    global("globalThis", runtime.globalObject)
+    global("NaN", boxed(0.0 / 0.0))
+    global("Infinity", boxed(1.0 / 0.0))
+    global("undefined", undefinedValue)
+}
+
+function argument(base: int, count: int, index: int): int => index < count ? regs[base &+ 2 &+ index] : undefinedValue
+
+function text(value: string): int => memory.fromText(value)
+
+/// Runs native function `id`, whose `this` and arguments are in the registers after `base`.
+export function call(id: int, base: int, count: int, isNew: bool): int
+{
+    var thisValue := regs[base &+ 1]
+    var first := argument(base, count, 0)
+    if (id >= 60 && id < 80)
+    {
+        return stringFunction(id, thisValue, first, base, count, isNew)
+    }
+    if (id >= 30 && id < 60)
+    {
+        return arrayFunction(id, thisValue, first, base, count)
+    }
+    if (id >= 100 && id < 120)
+    {
+        return mathFunction(id, first, base, count)
+    }
+    var second := argument(base, count, 1)
+    switch (id)
+    {
+        1 =>
+        {
+            mut var items: int[] = []
+            for (i in 1..<count)
+            {
+                items.push(regs[base + 2 + i])
+            }
+            return interpreter.invoke(thisValue, first, items)
+        }
+        2 =>
+        {
+            mut var items: int[] = []
+            if (isObject(second))
+            {
+                for (i in 0..<memory.elementCount(second & handleMask))
+                {
+                    items.push(getKeyed(second, -1 - i))
+                }
+            }
+            return interpreter.invoke(thisValue, first, items)
+        }
+        3 =>
+        {
+            var cell := memory.newObject(kindBound, memory.rootShape(runtime.functionProto, 2, 5))
+            heap[cell + 3] = thisValue
+            heap[cell + 4] = first
+            for (i in 1..<count)
+            {
+                memory.putElement(cell, i - 1, regs[base + 2 + i])
+            }
+            return objectTag | cell
+        }
+        4 => return text("function \{ [native code] \}")
+        10 =>
+        {
+            if (isObject(first))
+            {
+                return first
+            }
+            if (first == undefinedValue || first == nullValue)
+            {
+                return objectTag | memory.newObject(kindPlain, memory.objectShape)
+            }
+            return wrapPrimitive(first)
+        }
+        11 =>
+        {
+            if (thisValue == undefinedValue)
+            {
+                return text("[object Undefined]")
+            }
+            if (thisValue == nullValue)
+            {
+                return text("[object Null]")
+            }
+            var kind := isObject(thisValue) ? memory.kindOf(thisValue & handleMask) : 0
+            var name := switch (kind)
+            {
+                3 => "Array"
+                4 or 5 or 6 => "Function"
+                7 => "Error"
+                9 => "Date"
+                10 => "RegExp"
+                11 => "Arguments"
+                _ => isString(thisValue) ? "String" : isNumber(thisValue) ? "Number" : thisValue == trueValue || thisValue == falseValue ? "Boolean" : "Object"
+            }
+            return text("[object {name}]")
+        }
+        12 or 15 =>
+        {
+            var key := runtime.toKey(first)
+            if (failed || !isObject(thisValue))
+            {
+                return falseValue
+            }
+            if (runtime.ownKeyed(thisValue & handleMask, key) == holeValue)
+            {
+                return falseValue
+            }
+            return truth(id == 12 || runtime.ownKeys(thisValue & handleMask, false).contains(key))
+        }
+        13 => return thisValue
+        14 =>
+        {
+            mut var current := isObject(first) ? runtime.protoOf(first & handleMask) : nullValue
+            while (isObject(current))
+            {
+                if (current == thisValue)
+                {
+                    return trueValue
+                }
+                current = runtime.protoOf(current & handleMask)
+            }
+            return falseValue
+        }
+        16 => return plainObject(first, 5)
+        17 or 20 =>
+        {
+            var keys := memory.newArray()
+            if (isObject(first))
+            {
+                for (key, i in runtime.ownKeys(first & handleMask, id == 20))
+                {
+                    memory.putElement(keys, i, key > 0 ? memory.atomText[key] : toStringValue(-1 - key))
+                }
+            }
+            return objectTag | keys
+        }
+        18 => return isObject(first) ? runtime.protoOf(first & handleMask) : nullValue
+        19 =>
+        {
+            var key := runtime.toKey(second)
+            if (failed || !isObject(first))
+            {
+                return throwError(typeError, "Object.defineProperty called on non-object")
+            }
+            var descriptor := argument(base, count, 2)
+            var value := getMember(descriptor, memory.atomOf("value"))
+            var visible := runtime.toBoolean(getMember(descriptor, memory.atomOf("enumerable")))
+            if (key > 0 && runtime.ownMember(first & handleMask, key) == holeValue)
+            {
+                memory.addProperty(first & handleMask, key, value, visible ? 0 : memory.hiddenFlag)
+            }
+            else
+            {
+                setKeyed(first, key, value)
+            }
+            return first
+        }
+        21 =>
+        {
+            if (isObject(first))
+            {
+                memory.setProto(first & handleMask, second)
+            }
+            return first
+        }
+        80 =>
+        {
+            var value := count == 0 ? 0 : fromFloat(toNumber(first))
+            return isNew ? wrapPrimitive(value) : value
+        }
+        81 =>
+        {
+            var number := toFloat(unwrap(thisValue))
+            var radix := first == undefinedValue ? 10 : toInteger(first)
+            return radix == 10 ? toStringValue(unwrap(thisValue)) : text(radixText(number, radix))
+        }
+        82 =>
+        {
+            var number := toFloat(unwrap(thisValue))
+            return text(number.abs() >= 1e21 || number != number ? runtime.numberText(number) : number.format(decimals: toInteger(first)))
+        }
+        83 =>
+        {
+            var number := toFloat(unwrap(thisValue))
+            return first == undefinedValue ? toStringValue(unwrap(thisValue)) : text(precisionText(number, toInteger(first)))
+        }
+        84 or 92 => return unwrap(thisValue)
+        85 =>
+        {
+            var number := toNumber(first)
+            return truth(number != number)
+        }
+        86 =>
+        {
+            var number := toNumber(first)
+            return truth(number - number == 0.0)
+        }
+        87 => return parseInteger(first, second)
+        88 =>
+        {
+            var value := toStringValue(first)
+            mut var from := memory.flatten(value)
+            var to := from + memory.textLength(value)
+            while (from < to && runtime.isSpace(memory.chars[from] as int))
+            {
+                from += 1
+            }
+            var length := runtime.numberLength(from, to)
+            return length == 0 ? boxed(0.0 / 0.0) : fromFloat(runtime.readDecimal(from, from + length))
+        }
+        90 =>
+        {
+            var value := truth(runtime.toBoolean(first))
+            return isNew ? wrapPrimitive(value) : value
+        }
+        91 => return toStringValue(unwrap(thisValue))
+        120 =>
+        {
+            if (isObject(first) && memory.kindOf(first & handleMask) == kindRegExp)
+            {
+                return regexp.create(regexp.sourceOf(first & handleMask), second == undefinedValue ? text(regexp.flagText(first & handleMask)) : toStringValue(second))
+            }
+            return regexp.create(first == undefinedValue ? memory.emptyText : toStringValue(first), second == undefinedValue ? memory.emptyText : toStringValue(second))
+        }
+        121 or 122 =>
+        {
+            if (!isObject(thisValue) || memory.kindOf(thisValue & handleMask) != kindRegExp)
+            {
+                return throwError(typeError, "Receiver is not a RegExp")
+            }
+            var subject := toStringValue(first)
+            if (failed)
+            {
+                return undefinedValue
+            }
+            var found := execute(thisValue, subject)
+            if (id == 122)
+            {
+                return truth(found)
+            }
+            return found ? regexp.matchArray(subject) : nullValue
+        }
+        123 => return text("/{memory.toText(regexp.sourceOf(thisValue & handleMask))}/{regexp.flagText(thisValue & handleMask)}")
+        130 =>
+        {
+            var cell := memory.newObject(kindDate, memory.rootShape(runtime.dateProto, 1, 3))
+            heap[cell + 3] = count == 0 ? boxed(time.now().milliseconds as float) : fromFloat(toNumber(first))
+            return isNew ? objectTag | cell : toStringValue(heap[cell + 3])
+        }
+        131 => return boxed(time.now().milliseconds as float)
+        132 or 133 => return heap[(thisValue & handleMask) + 3]
+        140 or 141 or 142 or 143 or 144 or 145 or 146 =>
+        {
+            var cell := memory.newObject(kindError, memory.rootShape(runtime.errorProtos[id - 140], 0, 5))
+            if (first != undefinedValue)
+            {
+                memory.addProperty(cell, parser.atomMessage, toStringValue(first), memory.hiddenFlag)
+            }
+            return objectTag | cell
+        }
+        147 =>
+        {
+            var name := memory.toText(toStringValue(getMember(thisValue, parser.atomName)))
+            var message := memory.toText(toStringValue(getMember(thisValue, parser.atomMessage)))
+            return text(message.isEmpty ? name : "{name}: {message}")
+        }
+        150 =>
+        {
+            mut var line := ""
+            for (i in 0..<count)
+            {
+                if (i > 0)
+                {
+                    line += " "
+                }
+                line += memory.toText(toStringValue(regs[base + 2 + i]))
+                if (failed)
+                {
+                    return undefinedValue
+                }
+            }
+            print(line)
+            return undefinedValue
+        }
+        151 => return isString(first) ? evaluate(first) : first
+        152 =>
+        {
+            mut var names := ""
+            for (i in 0..<count - 1)
+            {
+                names += "{i > 0 ? "," : ""}{memory.toText(toStringValue(regs[base + 2 + i]))}"
+            }
+            var body := count > 0 ? memory.toText(toStringValue(regs[base + 1 + count])) : ""
+            return evaluate(text("return function anonymous({names}\n) \{\n{body}\n\}"))
+        }
+        _ => return throwError(typeError, "native function {id} isn't there")
+    }
+}
+
+function evaluate(source: int): int
+{
+    try
+    {
+        return interpreter.runScript(parser.parse(source, true))
+    }
+    catch (error: parser.SyntaxError)
+    {
+        return throwError(runtime.syntaxError, error.message)
+    }
+}
+
+function wrapPrimitive(value: int): int
+{
+    var proto := isString(value) ? runtime.stringProto : isNumber(value) ? runtime.numberProto : runtime.booleanProto
+    var cell := memory.newObject(kindBoxed, memory.rootShape(proto, 1, 3))
+    heap[cell + 3] = value
+    return objectTag | cell
+}
+
+function unwrap(value: int): int => isObject(value) && memory.kindOf(value & handleMask) == kindBoxed ? heap[(value & handleMask) + 3] : value
+
+// Numbers
+
+function radixText(number: float, radix: int): string
+{
+    if (number != number || number - number != 0.0)
+    {
+        return runtime.numberText(number)
+    }
+    var whole := math.floor(number.abs())
+    mut var digits := ""
+    if (whole < 9e15)
+    {
+        digits = (whole as int).format(radix: radix)
+    }
+    else
+    {
+        mut var rest := whole
+        while (rest >= 1.0)
+        {
+            digits = ((rest % radix as float) as int).format(radix: radix) + digits
+            rest = math.floor(rest / radix as float)
+        }
+    }
+    mut var fraction := number.abs() - whole
+    if (fraction > 0.0)
+    {
+        digits += "."
+        mut var step := memory.fromBits(memory.bitsOf(number.abs()) + 1) - number.abs()
+        while (fraction >= step && step < 1.0)
+        {
+            fraction *= radix as float
+            step *= radix as float
+            digits += (fraction as int).format(radix: radix)
+            fraction -= math.floor(fraction)
+        }
+    }
+    return number < 0.0 ? "-" + digits : digits
+}
+
+function precisionText(number: float, precision: int): string
+{
+    if (number == 0.0 || number != number || number - number != 0.0)
+    {
+        return number == 0.0 && precision > 1 ? "0." + "0".repeat(precision - 1) : runtime.numberText(number)
+    }
+    var exponent := math.floor(math.log10(number.abs())) as int
+    if (exponent < -6 || exponent >= precision)
+    {
+        var digits := (number / math.pow(10.0, exponent as float)).format(decimals: precision - 1)
+        return "{digits}e{exponent < 0 ? "-" : "+"}{exponent.abs()}"
+    }
+    return number.format(decimals: (precision - 1 - exponent).max(0))
+}
+
+function parseInteger(value: int, base: int): int
+{
+    if (isInt(value) && (base == undefinedValue || base == 10))
+    {
+        return value
+    }
+    var source := toStringValue(value)
+    if (failed)
+    {
+        return undefinedValue
+    }
+    mut var radix := runtime.toInt32(base)
+    mut var from := memory.flatten(source)
+    var to := from + memory.textLength(source)
+    while (from < to && runtime.isSpace(memory.chars[from] as int))
+    {
+        from += 1
+    }
+    var negative := from < to && memory.chars[from] as int == 45
+    if (from < to && (negative || memory.chars[from] as int == 43))
+    {
+        from += 1
+    }
+    if ((radix == 0 || radix == 16) && from + 1 < to && memory.chars[from] as int == 48 && (memory.chars[from + 1] as int | 32) == 120)
+    {
+        from += 2
+        radix = 16
+    }
+    if (radix == 0)
+    {
+        radix = 10
+    }
+    mut var number := 0.0
+    var start := from
+    while (from < to)
+    {
+        var digit := runtime.digitValue(memory.chars[from] as int)
+        if (digit < 0 || digit >= radix)
+        {
+            break
+        }
+        number = number * radix as float + digit as float
+        from += 1
+    }
+    if (from == start)
+    {
+        return boxed(0.0 / 0.0)
+    }
+    return fromFloat(negative ? -number : number)
+}
+
+function random(): float
+{
+    randomState = randomState ^ (randomState << 13)
+    randomState = randomState ^ ((randomState >> 7) & 0x1FFFFFFFFFFFFFF)
+    randomState = randomState ^ (randomState << 17)
+    return (randomState & 0x1FFFFFFFFFFFFF) as float / 9007199254740992.0
+}
+
+function mathFunction(id: int, first: int, base: int, count: int): int
+{
+    if (id == 100 && isInt(first))
+    {
+        return fromInt(first.abs())
+    }
+    if (id >= 101 && id <= 103 && isInt(first))
+    {
+        return first
+    }
+    if (id == 115 || id == 116)
+    {
+        mut var best := id == 115 ? 1.0 / 0.0 : -1.0 / 0.0
+        for (i in 0..<count)
+        {
+            var value := toNumber(regs[base + 2 + i])
+            if (value != value)
+            {
+                return boxed(value)
+            }
+            if (id == 115 ? value < best : value > best)
+            {
+                best = value
+            }
+        }
+        return fromFloat(best)
+    }
+    var x := toNumber(first)
+    if (failed)
+    {
+        return undefinedValue
+    }
+    return switch (id)
+    {
+        100 => fromFloat(x.abs())
+        101 => fromFloat(math.floor(x))
+        102 => fromFloat(math.ceil(x))
+        103 => fromFloat(math.floor(x) + (x - math.floor(x) >= 0.5 ? 1.0 : 0.0))
+        104 => fromFloat(math.sqrt(x))
+        105 => boxed(math.sin(x))
+        106 => boxed(math.cos(x))
+        107 => boxed(math.tan(x))
+        108 => boxed(math.asin(x))
+        109 => boxed(math.acos(x))
+        110 => boxed(math.atan(x))
+        111 => boxed(math.atan2(x, toNumber(argument(base, count, 1))))
+        112 => fromFloat(math.exp(x))
+        113 => fromFloat(math.log(x))
+        114 => fromFloat(math.pow(x, toNumber(argument(base, count, 1))))
+        _ => boxed(random())
+    }
+}
+
+// Arrays
+
+function arrayFunction(id: int, thisValue: int, first: int, base: int, count: int): int
+{
+    if (id == 30)
+    {
+        var made := memory.newArray()
+        if (count == 1 && isNumber(first))
+        {
+            var length := toFloat(first)
+            if (length < 0.0 || length > 4294967295.0 || math.floor(length) != length)
+            {
+                return throwError(rangeError, "Invalid array length")
+            }
+            runtime.setLength(made, length as int)
+        }
+        else
+        {
+            for (i in 0..<count)
+            {
+                memory.putElement(made, i, regs[base + 2 + i])
+            }
+        }
+        return objectTag | made
+    }
+    if (id == 31)
+    {
+        return truth(isObject(first) && memory.kindOf(first & handleMask) == kindArray)
+    }
+    if (!isObject(thisValue))
+    {
+        return throwError(typeError, "Array.prototype method called on something that isn't an object")
+    }
+    var cell := thisValue & handleMask
+    var length := memory.kindOf(cell) == kindArray ? memory.elementCount(cell) : toInteger(getMember(thisValue, parser.atomLength))
+    switch (id)
+    {
+        32 =>
+        {
+            for (i in 0..<count)
+            {
+                memory.putElement(cell, length + i, regs[base &+ 2 &+ i])
+            }
+            return length + count
+        }
+        33 =>
+        {
+            if (length == 0)
+            {
+                return undefinedValue
+            }
+            var last := getKeyed(thisValue, -length)
+            memory.resizeElements(cell, length - 1)
+            return last
+        }
+        34 =>
+        {
+            if (length == 0)
+            {
+                return undefinedValue
+            }
+            var value := getKeyed(thisValue, -1)
+            var block := heap[cell + 1]
+            for (i in 1..<length)
+            {
+                heap[block &+ 1 &+ i] = heap[block &+ 2 &+ i]
+            }
+            memory.resizeElements(cell, length - 1)
+            return value
+        }
+        35 =>
+        {
+            memory.resizeElements(cell, length + count)
+            var block := heap[cell + 1]
+            mut var i := length - 1
+            while (i >= 0)
+            {
+                heap[block + 2 + i + count] = heap[block + 2 + i]
+                i -= 1
+            }
+            for (j in 0..<count)
+            {
+                heap[block + 2 + j] = regs[base + 2 + j]
+            }
+            return length + count
+        }
+        36 =>
+        {
+            var from := position(first, length, 0)
+            var to := position(argument(base, count, 1), length, length)
+            return part(thisValue, from, to)
+        }
+        37 =>
+        {
+            var from := position(first, length, 0)
+            var removed := count == 0 ? 0 : count == 1 ? length - from : toInteger(argument(base, count, 1)).max(0).min(length - from)
+            var result := part(thisValue, from, from + removed)
+            var added := (count - 2).max(0)
+            mut var rest: int[] = []
+            for (i in from + removed..<length)
+            {
+                rest.push(runtime.ownElement(cell, i))
+            }
+            memory.resizeElements(cell, from)
+            for (i in 0..<added)
+            {
+                memory.putElement(cell, from + i, regs[base + 4 + i])
+            }
+            for (value, i in rest)
+            {
+                memory.putElement(cell, from + added + i, value)
+            }
+            return result
+        }
+        38 =>
+        {
+            var made := memory.newArray()
+            mut var at := 0
+            for (i in -1..<count)
+            {
+                var item := i < 0 ? thisValue : regs[base + 2 + i]
+                if (isObject(item) && memory.kindOf(item & handleMask) == kindArray)
+                {
+                    var size := memory.elementCount(item & handleMask)
+                    for (j in 0..<size)
+                    {
+                        memory.putElement(made, at + j, heap[heap[(item & handleMask) + 1] + 2 + j])
+                    }
+                    at += size
+                }
+                else
+                {
+                    memory.putElement(made, at, item)
+                    at += 1
+                }
+            }
+            return objectTag | made
+        }
+        39 or 50 =>
+        {
+            var separator := first == undefinedValue || id == 50 ? text(",") : toStringValue(first)
+            var saved := memory.held.length
+            memory.held.push(separator)
+            mut var pieces: int[] = []
+            for (i in 0..<length)
+            {
+                if (i > 0)
+                {
+                    pieces.push(separator)
+                }
+                var item := getKeyed(thisValue, -1 - i)
+                if (item != undefinedValue && item != nullValue)
+                {
+                    var piece := toStringValue(item)
+                    pieces.push(piece)
+                    if (isObject(item))
+                    {
+                        memory.held.push(piece)
+                    }
+                }
+                if (failed)
+                {
+                    break
+                }
+            }
+            while (memory.held.length > saved)
+            {
+                memory.held.pop()
+            }
+            return failed ? undefinedValue : joined(pieces)
+        }
+        40 =>
+        {
+            for (i in 0..<length / 2)
+            {
+                var value := getKeyed(thisValue, -1 - i)
+                setKeyed(thisValue, -1 - i, getKeyed(thisValue, -length + i))
+                setKeyed(thisValue, -length + i, value)
+            }
+            return thisValue
+        }
+        41 =>
+        {
+            mut var items: int[] = []
+            for (i in 0..<length)
+            {
+                var value := getKeyed(thisValue, -1 - i)
+                if (value != undefinedValue)
+                {
+                    items.push(value)
+                }
+            }
+            var sorted := mergeSort(items, first)
+            if (failed)
+            {
+                return undefinedValue
+            }
+            for (i in 0..<length)
+            {
+                setKeyed(thisValue, -1 - i, i < sorted.length ? sorted[i] : undefinedValue)
+            }
+            return thisValue
+        }
+        42 or 43 =>
+        {
+            for (step in 0..<length)
+            {
+                var i := id == 42 ? step : length - 1 - step
+                if (runtime.strictEquals(getKeyed(thisValue, -1 - i), first))
+                {
+                    return i
+                }
+            }
+            return -1
+        }
+        _ => return eachElement(id, thisValue, first, length, base, count)
+    }
+}
+
+// `forEach`, `map`, `filter`, `reduce`, `some` and `every`.
+function eachElement(id: int, thisValue: int, callback: int, length: int, base: int, count: int): int
+{
+    if (!runtime.isCallable(callback))
+    {
+        return throwError(typeError, "callback is not a function")
+    }
+    var made := objectTag | memory.newArray()
+    var saved := memory.held.length
+    memory.held.push(made)
+    mut var result := id == 44 ? undefinedValue : id == 48 ? falseValue : id == 49 ? trueValue : made
+    mut var start := 0
+    if (id == 47)
+    {
+        if (count < 2 && length == 0)
+        {
+            return throwError(typeError, "Reduce of empty array with no initial value")
+        }
+        result = count > 1 ? regs[base + 3] : getKeyed(thisValue, -1)
+        if (count < 2)
+        {
+            start = 1
+        }
+        memory.held.push(result)
+    }
+    var receiver := id == 47 ? undefinedValue : argument(base, count, 1)
+    for (i in start..<length)
+    {
+        if (!runtime.hasKeyed(thisValue, -1 - i))
+        {
+            continue
+        }
+        var item := getKeyed(thisValue, -1 - i)
+        var answer := interpreter.invoke(callback, receiver, id == 47 ? [result, item, i, thisValue] : [item, i, thisValue])
+        if (failed)
+        {
+            break
+        }
+        if (id == 45)
+        {
+            setKeyed(made, -1 - i, answer)
+        }
+        else if (id == 46)
+        {
+            if (runtime.toBoolean(answer))
+            {
+                memory.putElement(made & handleMask, memory.elementCount(made & handleMask), item)
+            }
+        }
+        else if (id == 47)
+        {
+            result = answer
+            memory.held[saved + 1] = answer
+        }
+        else if (id == 48 && runtime.toBoolean(answer))
+        {
+            result = trueValue
+            break
+        }
+        else if (id == 49 && !runtime.toBoolean(answer))
+        {
+            result = falseValue
+            break
+        }
+    }
+    while (memory.held.length > saved)
+    {
+        memory.held.pop()
+    }
+    return result
+}
+
+function position(value: int, length: int, missing: int): int
+{
+    if (value == undefinedValue)
+    {
+        return missing
+    }
+    var index := toInteger(value)
+    return index < 0 ? (length + index).max(0) : index.min(length)
+}
+
+function part(value: int, from: int, to: int): int
+{
+    var made := memory.newArray()
+    if (to > from)
+    {
+        memory.reserveElements(made, to - from)
+        for (i in from..<to)
+        {
+            memory.putElement(made, i - from, runtime.ownElement(value & handleMask, i))
+        }
+    }
+    return objectTag | made
+}
+
+function mergeSort(items: int[], order: int): int[]
+{
+    if (items.length < 2 || failed)
+    {
+        return items
+    }
+    var middle := items.length / 2
+    var left := mergeSort(items[0..<middle], order)
+    var right := mergeSort(items[middle..<items.length], order)
+    mut var result: int[] = []
+    mut var i := 0
+    mut var j := 0
+    while (i < left.length && j < right.length && !failed)
+    {
+        mut var after := false
+        if (order == undefinedValue)
+        {
+            after = memory.compareText(toStringValue(left[i]), toStringValue(right[j])) > 0
+        }
+        else
+        {
+            var answer := interpreter.invoke(order, undefinedValue, [left[i], right[j]])
+            after = !failed && toNumber(answer) > 0.0
+        }
+        if (after)
+        {
+            result.push(right[j])
+            j += 1
+        }
+        else
+        {
+            result.push(left[i])
+            i += 1
+        }
+    }
+    return result + left[i..<left.length] + right[j..<right.length]
+}
+
+/// Strings one after another as one.
+function joined(pieces: int[]): int
+{
+    if (pieces.length == 0)
+    {
+        return memory.emptyText
+    }
+    if (pieces.length == 1)
+    {
+        return pieces[0]
+    }
+    mut var length := 0
+    for (piece in pieces)
+    {
+        memory.flatten(piece)
+        length += memory.textLength(piece)
+    }
+    memory.reserveChars(length)
+    var start := memory.charTop
+    for (piece in pieces)
+    {
+        var from := memory.flatten(piece)
+        var size := memory.textLength(piece)
+        var to := memory.charTop
+        for (i in 0..<size)
+        {
+            memory.chars[to &+ i] = memory.chars[from &+ i]
+        }
+        memory.charTop = to + size
+    }
+    return memory.endText(start)
+}
+
+// Strings
+
+function find(where: int, what: int, from: int): int
+{
+    var x := memory.flatten(where)
+    var y := memory.flatten(what)
+    var size := memory.textLength(what)
+    var last := memory.textLength(where) - size
+    for (i in from..=last)
+    {
+        mut var j := 0
+        while (j < size && memory.chars[x &+ i &+ j] == memory.chars[y &+ j])
+        {
+            j = j &+ 1
+        }
+        if (j == size)
+        {
+            return i
+        }
+    }
+    return -1
+}
+
+function stringFunction(id: int, thisValue: int, first: int, base: int, count: int, isNew: bool): int
+{
+    if (id == 60)
+    {
+        var value := count == 0 ? memory.emptyText : toStringValue(first)
+        return isNew && !failed ? wrapPrimitive(value) : value
+    }
+    if (id == 61)
+    {
+        if (count == 1)
+        {
+            return memory.charString(runtime.toInt32(first) & 0xFFFF)
+        }
+        var start := memory.charTop
+        for (i in 0..<count)
+        {
+            memory.addChar(runtime.toInt32(regs[base + 2 + i]))
+        }
+        return memory.endText(start)
+    }
+    if (thisValue == undefinedValue || thisValue == nullValue)
+    {
+        return throwError(typeError, "String.prototype method called on null or undefined")
+    }
+    var value := isString(thisValue) ? thisValue : toStringValue(unwrap(thisValue))
+    if (failed)
+    {
+        return undefinedValue
+    }
+    var length := memory.textLength(value)
+    switch (id)
+    {
+        62 =>
+        {
+            var index := toInteger(first)
+            return index < 0 || index >= length ? memory.emptyText : memory.charString(memory.charAt(value, index))
+        }
+        63 =>
+        {
+            var index := toInteger(first)
+            return index < 0 || index >= length ? boxed(0.0 / 0.0) : memory.charAt(value, index)
+        }
+        64 => return find(value, toStringValue(first), toInteger(argument(base, count, 1)).max(0).min(length))
+        65 =>
+        {
+            var what := toStringValue(first)
+            mut var from := length - memory.textLength(what)
+            if (count > 1)
+            {
+                from = from.min(toInteger(argument(base, count, 1)).max(0))
+            }
+            while (from >= 0)
+            {
+                if (memory.sameText(memory.substring(value, from, from + memory.textLength(what)), what))
+                {
+                    return from
+                }
+                from -= 1
+            }
+            return -1
+        }
+        66 =>
+        {
+            var from := toInteger(first).max(0).min(length)
+            var to := argument(base, count, 1) == undefinedValue ? length : toInteger(argument(base, count, 1)).max(0).min(length)
+            return memory.substring(value, from.min(to), from.max(to))
+        }
+        67 =>
+        {
+            var from := position(first, length, 0)
+            var size := argument(base, count, 1) == undefinedValue ? length : toInteger(argument(base, count, 1))
+            return memory.substring(value, from, (from + size.min(length)).min(length))
+        }
+        68 => return memory.substring(value, position(first, length, 0), position(argument(base, count, 1), length, length))
+        69 => return split(value, first, argument(base, count, 1))
+        70 or 71 =>
+        {
+            var from := memory.flatten(value)
+            memory.reserveChars(length)
+            var start := memory.charTop
+            for (i in 0..<length)
+            {
+                var unit := memory.chars[from + i] as int
+                if (unit < 128)
+                {
+                    var change := id == 70 ? unit >= 65 && unit <= 90 : unit >= 97 && unit <= 122
+                    memory.addChar(change ? unit ^ 32 : unit)
+                }
+                else
+                {
+                    var letter := char.fromCode(unit)
+                    memory.addChar(letter == null ? unit : id == 70 ? letter.toLower().code : letter.toUpper().code)
+                }
+            }
+            return memory.endText(start)
+        }
+        72 => return replace(value, first, argument(base, count, 1))
+        73 =>
+        {
+            var pattern := isRegExp(first) ? first : regexp.create(first == undefinedValue ? memory.emptyText : toStringValue(first), memory.emptyText)
+            if (failed)
+            {
+                return undefinedValue
+            }
+            if (!regexp.isGlobal(pattern & handleMask))
+            {
+                return execute(pattern, value) ? regexp.matchArray(value) : nullValue
+            }
+            var made := memory.newArray()
+            mut var at := 0
+            while (at <= length && regexp.search(regexp.programOf(pattern & handleMask), value, at))
+            {
+                memory.putElement(made, memory.elementCount(made), regexp.groupText(value, 0))
+                at = regexp.edges[1] == regexp.edges[0] ? regexp.edges[1] + 1 : regexp.edges[1]
+            }
+            setMember(pattern, parser.atomLastIndex, 0)
+            return memory.elementCount(made) == 0 ? nullValue : objectTag | made
+        }
+        74 =>
+        {
+            var pattern := isRegExp(first) ? first : regexp.create(toStringValue(first), memory.emptyText)
+            if (failed)
+            {
+                return undefinedValue
+            }
+            return regexp.search(regexp.programOf(pattern & handleMask), value, 0) ? regexp.edges[0] : -1
+        }
+        75 =>
+        {
+            mut var result := value
+            for (i in 0..<count)
+            {
+                result = memory.concat(result, toStringValue(regs[base + 2 + i]))
+            }
+            return result
+        }
+        76 =>
+        {
+            var start := memory.flatten(value)
+            mut var from := 0
+            mut var to := length
+            while (from < to && runtime.isSpace(memory.chars[start + from] as int))
+            {
+                from += 1
+            }
+            while (to > from && runtime.isSpace(memory.chars[start + to - 1] as int))
+            {
+                to -= 1
+            }
+            return memory.substring(value, from, to)
+        }
+        78 => return memory.compareText(value, toStringValue(first)).max(-1).min(1)
+        _ => return value
+    }
+}
+
+function isRegExp(value: int): bool => isObject(value) && memory.kindOf(value & handleMask) == kindRegExp
+
+// Matches a string the way `exec` does, going on from `lastIndex` with the `g` flag.
+function execute(pattern: int, subject: int): bool
+{
+    var cell := pattern & handleMask
+    var isGlobal := regexp.isGlobal(cell)
+    var from := isGlobal ? toInteger(getMember(pattern, parser.atomLastIndex)) : 0
+    var found := from >= 0 && from <= memory.textLength(subject) && regexp.search(regexp.programOf(cell), subject, from)
+    if (isGlobal)
+    {
+        setMember(pattern, parser.atomLastIndex, found ? regexp.edges[1] : 0)
+    }
+    return found
+}
+
+function split(value: int, separator: int, limit: int): int
+{
+    var made := memory.newArray()
+    var length := memory.textLength(value)
+    var most := limit == undefinedValue ? 4294967295 : toInteger(limit)
+    if (separator == undefinedValue)
+    {
+        memory.putElement(made, 0, value)
+        return objectTag | made
+    }
+    if (isRegExp(separator))
+    {
+        var program := regexp.programOf(separator & handleMask)
+        if (length == 0)
+        {
+            if (!regexp.search(program, value, 0))
+            {
+                memory.putElement(made, 0, value)
+            }
+            return objectTag | made
+        }
+        mut var last := 0
+        mut var at := 0
+        while (at < length && regexp.search(program, value, at))
+        {
+            var from := regexp.edges[0]
+            var to := regexp.edges[1]
+            if (from >= length)
+            {
+                break
+            }
+            // An empty match splits only between characters.
+            if (to == from && to == last)
+            {
+                at = from + 1
+                if (at >= length || !regexp.search(program, value, at) || regexp.edges[0] >= length)
+                {
+                    break
+                }
+                continue
+            }
+            memory.putElement(made, memory.elementCount(made), memory.substring(value, last, from))
+            for (group in 1..<regexp.edges.length / 2)
+            {
+                memory.putElement(made, memory.elementCount(made), regexp.groupText(value, group))
+            }
+            last = to
+            at = to == from ? to + 1 : to
+        }
+        memory.putElement(made, memory.elementCount(made), memory.substring(value, last, length))
+    }
+    else
+    {
+        var what := toStringValue(separator)
+        var size := memory.textLength(what)
+        if (size == 0)
+        {
+            for (i in 0..<length)
+            {
+                memory.putElement(made, i, memory.substring(value, i, i + 1))
+            }
+        }
+        else
+        {
+            mut var last := 0
+            while (true)
+            {
+                var next := find(value, what, last)
+                memory.putElement(made, memory.elementCount(made), memory.substring(value, last, next < 0 ? length : next))
+                if (next < 0)
+                {
+                    break
+                }
+                last = next + size
+            }
+        }
+    }
+    if (memory.elementCount(made) > most)
+    {
+        memory.resizeElements(made, most)
+    }
+    return objectTag | made
+}
+
+function replace(value: int, pattern: int, replacement: int): int
+{
+    var isFunction := runtime.isCallable(replacement)
+    var template := isFunction ? replacement : toStringValue(replacement)
+    var length := memory.textLength(value)
+    var saved := memory.held.length
+    mut var pieces: int[] = []
+    mut var last := 0
+    if (isRegExp(pattern))
+    {
+        var program := regexp.programOf(pattern & handleMask)
+        var isGlobal := regexp.isGlobal(pattern & handleMask)
+        mut var at := 0
+        while (at <= length && regexp.search(program, value, at))
+        {
+            var from := regexp.edges[0]
+            var to := regexp.edges[1]
+            if (from > last)
+            {
+                pieces.push(memory.substring(value, last, from))
+            }
+            if (isFunction)
+            {
+                mut var items: int[] = []
+                for (group in 0..<regexp.edges.length / 2)
+                {
+                    items.push(regexp.groupText(value, group))
+                }
+                items += [from, value]
+                // What's been made so far is only here, and the function may cause a collection.
+                memory.held += pieces
+                pieces = pieces + [toStringValue(interpreter.invoke(template, undefinedValue, items))]
+                if (failed)
+                {
+                    break
+                }
+            }
+            else
+            {
+                expand(template, value, mut pieces)
+            }
+            last = to
+            at = to == from ? to + 1 : to
+            if (!isGlobal)
+            {
+                break
+            }
+        }
+        if (isGlobal)
+        {
+            setMember(pattern, parser.atomLastIndex, 0)
+        }
+    }
+    else
+    {
+        var what := toStringValue(pattern)
+        var from := find(value, what, 0)
+        if (from >= 0)
+        {
+            regexp.edges = [from, from + memory.textLength(what)]
+            pieces.push(memory.substring(value, 0, from))
+            if (isFunction)
+            {
+                pieces.push(toStringValue(interpreter.invoke(template, undefinedValue, [what, from, value])))
+            }
+            else
+            {
+                expand(template, value, mut pieces)
+            }
+            last = from + memory.textLength(what)
+        }
+    }
+    while (memory.held.length > saved)
+    {
+        memory.held.pop()
+    }
+    if (failed)
+    {
+        return undefinedValue
+    }
+    if (last == 0 && pieces.length == 0)
+    {
+        return value
+    }
+    if (last < length)
+    {
+        pieces.push(memory.substring(value, last, length))
+    }
+    return joined(pieces)
+}
+
+// Adds a replacement's text, with `$1`, `$&` and the like filled in from the last match.
+function expand(template: int, value: int, mut pieces: int[])
+{
+    var start := memory.flatten(template)
+    var length := memory.textLength(template)
+    mut var plain := 0
+    mut var i := 0
+    while (i + 1 < length)
+    {
+        if (memory.chars[start + i] as int != 36)
+        {
+            i += 1
+            continue
+        }
+        var next := memory.chars[start + i + 1] as int
+        mut var piece := -1
+        mut var used := 2
+        if (next == 36)
+        {
+            piece = memory.charString(36)
+        }
+        else if (next == 38)
+        {
+            piece = regexp.groupText(value, 0)
+        }
+        else if (next == 96)
+        {
+            piece = memory.substring(value, 0, regexp.edges[0])
+        }
+        else if (next == 39)
+        {
+            piece = memory.substring(value, regexp.edges[1], memory.textLength(value))
+        }
+        else if (next >= 48 && next <= 57)
+        {
+            mut var group := next - 48
+            if (i + 2 < length)
+            {
+                var digit := memory.chars[start + i + 2] as int - 48
+                if (digit >= 0 && digit <= 9 && group * 10 + digit < regexp.edges.length / 2)
+                {
+                    group = group * 10 + digit
+                    used = 3
+                }
+            }
+            if (group > 0 && group < regexp.edges.length / 2)
+            {
+                var found := regexp.groupText(value, group)
+                piece = found == undefinedValue ? memory.emptyText : found
+            }
+        }
+        if (piece == -1)
+        {
+            i += 1
+            continue
+        }
+        if (i > plain)
+        {
+            pieces.push(memory.substring(template, plain, i))
+        }
+        if (memory.textLength(piece) > 0)
+        {
+            pieces.push(piece)
+        }
+        i += used
+        plain = i
+    }
+    if (plain < length)
+    {
+        pieces.push(memory.substring(template, plain, length))
+    }
+}

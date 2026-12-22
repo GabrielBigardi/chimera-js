@@ -1,0 +1,44 @@
+/// A JavaScript engine: `chijs program.js`.
+import builtins
+import interpreter
+import memory
+import parser
+import runtime
+import std.fs
+import std.process
+
+function main(args: string[])
+{
+    if (args.length == 0)
+    {
+        printError("usage: chijs program.js")
+        process.exit(2)
+    }
+    memory.startHeap()
+    memory.startText()
+    parser.startNames()
+    interpreter.start()
+    builtins.start()
+    try
+    {
+        var source := memory.fromText(fs.read(args[0]))
+        interpreter.runScript(parser.parse(source))
+    }
+    catch (error: parser.SyntaxError)
+    {
+        printError("SyntaxError: {error.message}")
+        process.exit(1)
+    }
+    catch (error: fs.IoError)
+    {
+        printError(error.message)
+        process.exit(1)
+    }
+    if (runtime.failed)
+    {
+        var thrown := runtime.exception
+        runtime.failed = false
+        printError("Uncaught {memory.toText(runtime.toStringValue(thrown))}")
+        process.exit(1)
+    }
+}
